@@ -46,6 +46,7 @@ async function areFriends(a, b, q) {
 async function friendsOf(userId) {
   const { rows } = await pool.query(
     `SELECT u.id, u.username, u.display_name, f.created_at AS since,
+            fa.alias,
             p.avatar_storage_key, p.updated_at AS profile_updated_at,
             (SELECT r.code FROM battle_rooms r
               WHERE r.deleted_at IS NULL AND r.status IN ('lobby','starting','in_battle')
@@ -55,14 +56,84 @@ async function friendsOf(userId) {
        FROM friendships f
        JOIN users u ON u.id = CASE WHEN f.user_a = $1 THEN f.user_b ELSE f.user_a END
        LEFT JOIN user_profiles p ON p.user_id = u.id
+       LEFT JOIN friend_aliases fa ON fa.owner_id = $1 AND fa.friend_id = u.id
       WHERE $1 IN (f.user_a, f.user_b) AND u.account_status = 'active'
-      ORDER BY lower(COALESCE(u.display_name, u.username))`, [userId]);
+      ORDER BY lower(COALESCE(fa.alias, u.display_name, u.username))`, [userId]);
   return rows.map((r) => ({
     id: r.id, username: r.username, display_name: r.display_name, since: r.since,
+    // v84: MY private label for this friend (null when I have not set one).
+    // Other users' rows are never affected — the alias lives in the
+    // (owner_id, friend_id) row belonging to me only.
+    alias: r.alias || null,
     avatar_url: avatarUrlOf(r.avatar_storage_key, r.profile_updated_at),
     online: rt.isUserOnline(r.id),
     room_code: r.room_code || null,
   }));
+}
+
+/**
+ * v84 — PERSONAL FRIEND DISPLAY NAMES
+ * A private per-user label: (owner_id = me, friend_id = target) → alias.
+ * It is used only when rendering for the owner. It never writes to users,
+ * user_profiles, or the friend's own account, and it never changes any ID the
+ * UI acts on: every button still targets `friend.id` (the real user UUID).
+ */
+const ALIAS_MAX = 40;
+function cleanAlias(raw) {
+  // Strip control characters and collapse whitespace; keep emoji/punctuation.
+  return String(raw == null ? '' : raw)
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+router.get('/friends/aliases', ah(async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT friend_id, alias FROM friend_aliases WHERE owner_id = $1`, [req.user.id]);
+  const aliases = {};
+  for (const r of rows) aliases[r.friend_id] = r.alias;
+  res.json({ aliases });
+}));
+
+router.put('/friends/:userId/alias', ah(async (req, res) => {
+  const me = req.user.id, target = String(req.params.userId || '');
+  if (!/^[0-9a-f-]{36}$/i.test(target)) throw new HttpError(400, 'Invalid user id.');
+  if (target === me) throw new HttpError(400, 'You cannot rename yourself here.');
+  if (!(await areFriends(me, target))) throw new HttpError(403, 'You can only rename your friends.');
+  const raw = req.body && req.body.alias;
+  const alias = cleanAlias(raw);
+  if (typeof raw === 'string' && raw.trim() && !alias)
+    throw new HttpError(400, 'That name has no usable characters.');
+  if (alias.length > ALIAS_MAX)
+    throw new HttpError(400, `Keep the name to ${ALIAS_MAX} characters or fewer.`);
+  if (!alias) {
+    // Empty alias = "clear it" → back to the friend's real name.
+    await pool.query(`DELETE FROM friend_aliases WHERE owner_id=$1 AND friend_id=$2`, [me, target]);
+    return res.json({ ok: true, user_id: target, alias: null });
+  }
+  await pool.query(
+    `INSERT INTO friend_aliases (owner_id, friend_id, alias, updated_at)
+     VALUES ($1,$2,$3,now())
+     ON CONFLICT (owner_id, friend_id)
+       DO UPDATE SET alias = EXCLUDED.alias, updated_at = now()`,
+    [me, target, alias]);
+  res.json({ ok: true, user_id: target, alias });
+}));
+
+router.delete('/friends/:userId/alias', ah(async (req, res) => {
+  const me = req.user.id, target = String(req.params.userId || '');
+  if (!/^[0-9a-f-]{36}$/i.test(target)) throw new HttpError(400, 'Invalid user id.');
+  await pool.query(`DELETE FROM friend_aliases WHERE owner_id=$1 AND friend_id=$2`, [me, target]);
+  res.json({ ok: true, user_id: target, alias: null });
+}));
+
+/** owner_id → friend_id → alias for a set of users (used by messaging). */
+async function aliasesFor(ownerId, friendIds) {
+  const ids = (friendIds || []).filter(Boolean);
+  if (!ids.length) return new Map();
+  const { rows } = await pool.query(
+    `SELECT friend_id, alias FROM friend_aliases WHERE owner_id=$1 AND friend_id = ANY($2::uuid[])`,
+    [ownerId, ids]);
+  return new Map(rows.map((r) => [String(r.friend_id), r.alias]));
 }
 
 router.get('/friends/list', ah(async (req, res) => {
@@ -344,4 +415,4 @@ router.post('/teams/draft/open-room', ah(async (req, res) => {
   res.status(201).json({ ok: true, room_code: room.code, visibility: room.visibility || visibility, invited });
 }));
 
-module.exports = { router, friendsOf, areFriends, inviteToRoom };
+module.exports = { router, friendsOf, areFriends, inviteToRoom, aliasesFor };

@@ -5,7 +5,9 @@
   "description": "Art Arena — Phase 1 Foundation: Authentication service (dev)",
   "main": "server.js",
   "scripts": {
-    "start": "node --env-file=.env server.js"
+    "start": "node --env-file=.env server.js",
+    "test:receipts": "node --test tests/message-receipts.test.js",
+    "test:messages-integration": "node tests/messages-core.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",

@@ -4,8 +4,8 @@
  *  ART ARENA™ — v73 COMMUNITY phase 6 · MESSAGES (DMs + groups)
  * ============================================================================
  *  Built ON the dormant shipped tables (conversations/messages/mutes),
- *  extended with groups + membership + per-member read state. One message
- *  store, one realtime channel, no polling. Safety is server-enforced:
+ *  extended with groups + membership + persistent per-message receipts. One
+ *  message store, one realtime channel, no polling. Safety is server-enforced:
  *  threads start between friends only, blocks kill sending everywhere,
  *  bodies capped at the DB check (4000), per-user rate limit.
  */
@@ -13,14 +13,17 @@ const express = require('express');
 const { pool, HttpError, ah, requireAuth, avatarUrlOf, premiumOf, themeCatalog } = require('./lib');
 const multer = require('multer');
 const rt = require('./realtime');
+const { aggregateReceiptStatus, advanceReceipt } = require('./message-receipts');
 const { notifyUser } = require('./notify');
-const { areFriends } = require('./friends');
+const { areFriends, aliasesFor } = require('./friends');
+const disappear = require('./disappearing');
 
 const router = express.Router();
 router.use(requireAuth);
 
 const av = (r) => avatarUrlOf(r.avatar_storage_key, r.updated_at);
 const UUID = /^[0-9a-f-]{36}$/i;
+const RECEIPT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // anti-spam (§51): 120 messages/hour per sender
 const buckets = new Map();
@@ -52,15 +55,126 @@ async function assertMember(me, threadId) {
   if (!rows[0]) throw new HttpError(404, 'Thread not found.');
 }
 
+function groupReceiptRows(rows) {
+  const grouped = new Map();
+  for (const row of rows || []) {
+    const id = String(row.message_id);
+    if (!grouped.has(id)) grouped.set(id, []);
+    grouped.get(id).push(row);
+  }
+  return grouped;
+}
+
+async function receiptRowsForMessages(db, messageIds, lock = false) {
+  if (!messageIds || !messageIds.length) return [];
+  const { rows } = await db.query(
+    `SELECT message_id, recipient_id, delivered_at, read_at
+       FROM message_receipts
+      WHERE message_id = ANY($1::uuid[])
+      ORDER BY message_id, recipient_id${lock ? ' FOR UPDATE' : ''}`,
+    [messageIds]);
+  return rows;
+}
+
+async function receiptStatusMap(db, messageIds) {
+  const rows = await receiptRowsForMessages(db, messageIds);
+  const grouped = groupReceiptRows(rows);
+  return new Map((messageIds || []).map((id) => {
+    const key = String(id);
+    return [key, aggregateReceiptStatus(grouped.get(key) || [])];
+  }));
+}
+
+/** Persist a recipient acknowledgement, monotonically and once per message. */
+async function acknowledgeReceipts(me, threadId, rawIds, event) {
+  if (!Array.isArray(rawIds)) throw new HttpError(400, 'message_ids must be an array.');
+  if (rawIds.length > 100) throw new HttpError(400, 'A receipt batch may contain at most 100 messages.');
+  const ids = [...new Set(rawIds.map((id) => String(id)))];
+  if (ids.some((id) => !RECEIPT_UUID.test(id))) throw new HttpError(400, 'Invalid message id.');
+  await assertMember(me, threadId);
+  if (!ids.length) return { updated: 0, statuses: [] };
+
+  const db = await pool.connect();
+  let result = { updated: 0, statuses: [] };
+  try {
+    await db.query('BEGIN');
+    // Lock only messages in this thread that were sent by somebody else.
+    // This prevents cross-thread, self, and forged receipt acknowledgements.
+    const { rows: messages } = await db.query(
+      `SELECT id, sender_id FROM messages
+        WHERE conversation_id=$1 AND id=ANY($2::uuid[]) AND sender_id<>$3
+        ORDER BY id FOR UPDATE`, [threadId, ids, me]);
+    const validIds = messages.map((m) => String(m.id));
+    if (!validIds.length) {
+      await db.query('COMMIT');
+      return result;
+    }
+
+    // Lazily snapshot every recipient for a verified legacy message. The
+    // old cursor is stored only in legacy_read (never as a receipt timestamp),
+    // and this preserves group aggregation without a startup-time table scan.
+    await db.query(
+      `INSERT INTO message_receipts (message_id, recipient_id, legacy_read)
+       SELECT m.id, cm.user_id, COALESCE(m.created_at <= cm.last_read_at, false)
+         FROM messages m JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
+        WHERE m.conversation_id=$1 AND m.id=ANY($2::uuid[]) AND cm.user_id<>m.sender_id
+       ON CONFLICT (message_id, recipient_id) DO NOTHING`, [threadId, validIds]);
+
+    const beforeRows = await receiptRowsForMessages(db, validIds, true);
+    const beforeGroups = groupReceiptRows(beforeRows);
+    const beforeStatus = new Map(messages.map((m) => {
+      const id = String(m.id);
+      return [id, aggregateReceiptStatus(beforeGroups.get(id) || [])];
+    }));
+    const { rows: clock } = await db.query('SELECT now() AS receipt_at');
+    const receiptAt = clock[0].receipt_at;
+    const updates = [];
+    for (const row of beforeRows) {
+      if (String(row.recipient_id) !== String(me)) continue;
+      const next = advanceReceipt(row, event, receiptAt);
+      if (next.changed) updates.push({ message_id: String(row.message_id), ...next });
+    }
+
+    if (updates.length) {
+      await db.query(
+        `UPDATE message_receipts AS mr
+            SET delivered_at=u.delivered_at, read_at=u.read_at
+           FROM unnest($1::uuid[], $2::timestamptz[], $3::timestamptz[])
+                AS u(message_id, delivered_at, read_at)
+          WHERE mr.message_id=u.message_id AND mr.recipient_id=$4`,
+        [updates.map((x) => x.message_id), updates.map((x) => x.delivered_at),
+          updates.map((x) => x.read_at), me]);
+    }
+
+    const afterRows = await receiptRowsForMessages(db, validIds);
+    const afterGroups = groupReceiptRows(afterRows);
+    const senderById = new Map(messages.map((m) => [String(m.id), String(m.sender_id)]));
+    const statuses = [];
+    for (const id of validIds) {
+      const status = aggregateReceiptStatus(afterGroups.get(id) || []);
+      if (status !== beforeStatus.get(id)) statuses.push({ message_id: id, sender_id: senderById.get(id), status });
+    }
+    await db.query('COMMIT');
+    result = { updated: updates.length, statuses };
+  } catch (err) {
+    try { await db.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally {
+    db.release();
+  }
+  return result;
+}
+
 // ---- v81 phase 8: message notification + sound preferences ----------------
 // One row per user; absence of a row means the defaults (both ON). The two
 // toggles are independent columns — neither implies the other.
 async function messagePrefs(userId) {
   const { rows } = await pool.query(
-    `SELECT msg_notifications, msg_sound FROM user_message_prefs WHERE user_id = $1`, [userId]);
+    `SELECT msg_notifications, msg_sound, msg_disappear FROM user_message_prefs WHERE user_id = $1`, [userId]);
   return rows[0]
-    ? { notifications: !!rows[0].msg_notifications, sound: !!rows[0].msg_sound }
-    : { notifications: true, sound: true };
+    ? { notifications: !!rows[0].msg_notifications, sound: !!rows[0].msg_sound,
+        disappear: disappear.normaliseMode(rows[0].msg_disappear) }
+    : { notifications: true, sound: true, disappear: disappear.DEFAULT_MODE };
 }
 router.get('/prefs', ah(async (req, res) => {
   res.json(await messagePrefs(req.user.id));
@@ -68,31 +182,46 @@ router.get('/prefs', ah(async (req, res) => {
 router.put('/prefs', ah(async (req, res) => {
   const b = req.body || {};
   const cur = await messagePrefs(req.user.id);
+  // v84 disappearing messages: an explicit, validated mode. Changing it only
+  // affects messages sent afterwards — nothing existing is rewritten or
+  // deleted (the mode is snapshotted per message at send time).
+  if (b.disappear !== undefined && !disappear.isValidMode(b.disappear))
+    throw new HttpError(400, 'Unknown disappearing-messages option.');
   const next = {
     notifications: b.notifications === undefined ? cur.notifications : !!b.notifications,
     sound: b.sound === undefined ? cur.sound : !!b.sound,
+    disappear: b.disappear === undefined ? cur.disappear : disappear.normaliseMode(b.disappear),
   };
   await pool.query(
-    `INSERT INTO user_message_prefs (user_id, msg_notifications, msg_sound, updated_at)
-     VALUES ($1, $2, $3, now())
+    `INSERT INTO user_message_prefs (user_id, msg_notifications, msg_sound, msg_disappear, updated_at)
+     VALUES ($1, $2, $3, $4, now())
      ON CONFLICT (user_id) DO UPDATE SET msg_notifications = EXCLUDED.msg_notifications,
-        msg_sound = EXCLUDED.msg_sound, updated_at = now()`,
-    [req.user.id, next.notifications, next.sound]);
+        msg_sound = EXCLUDED.msg_sound, msg_disappear = EXCLUDED.msg_disappear, updated_at = now()`,
+    [req.user.id, next.notifications, next.sound, next.disappear]);
   res.json(next);
 }));
 
-function threadShape(c, members, me, last, unread) {
+function threadShape(c, members, me, last, unread, aliases) {
   const others = members.filter((m) => m.user_id !== me);
+  const nameOf = (m) => (aliases && aliases.get(String(m.user_id))) || m.display_name || m.username;
   return {
     id: c.id, is_group: c.is_group, name: c.is_group ? c.name : null,
-    title: c.is_group ? c.name : (others[0] ? (others[0].display_name || others[0].username) : '…'),
-    members: members.map((m) => ({ id: m.user_id, username: m.username, display_name: m.display_name, avatar_url: av(m) })),
-    last: last ? { id: last.id, body: last.body, sender_id: last.sender_id, created_at: last.created_at } : null,
+    // DM titles use MY private alias for that friend when I have set one.
+    title: c.is_group ? c.name : (others[0] ? nameOf(others[0]) : '…'),
+    // `members` keeps the real account names (use these for matching/actions);
+    // `alias` is my private label and `shown_name` is what I should render.
+    members: members.map((m) => ({ id: m.user_id, username: m.username, display_name: m.display_name,
+      alias: (aliases && aliases.get(String(m.user_id))) || null,
+      shown_name: nameOf(m), avatar_url: av(m) })),
+    // A disappearing message that has been purged leaves a neutral placeholder
+    // in the preview instead of its content.
+    last: last ? { id: last.id, body: last.body, sender_id: last.sender_id, created_at: last.created_at,
+      purged: !!last.purged_at, disappear_mode: last.disappear_mode || null } : null,
     unread, updated_at: c.updated_at,
   };
 }
 
-// ---- list my threads (newest first; unread from per-member read state) ----
+// ---- list my threads (newest first; unread from persisted per-message receipts) ----
 router.get('/threads', ah(async (req, res) => {
   const me = req.user.id;
   const { rows: convs } = await pool.query(
@@ -101,14 +230,22 @@ router.get('/threads', ah(async (req, res) => {
   const out = [];
   for (const c of convs) {
     const members = await memberRows(c.id);
-    const { rows: [my] } = await pool.query(
-      `SELECT last_read_at FROM conversation_members WHERE conversation_id=$1 AND user_id=$2`, [c.id, me]);
     const { rows: [un] } = await pool.query(
-      `SELECT count(*)::int n FROM messages WHERE conversation_id=$1 AND sender_id <> $2 AND created_at > $3`,
-      [c.id, me, my.last_read_at]);
+      `SELECT count(*)::int n
+         FROM messages m
+         JOIN conversation_members cm ON cm.conversation_id=m.conversation_id AND cm.user_id=$2
+         LEFT JOIN message_receipts mr ON mr.message_id=m.id AND mr.recipient_id=$2
+        WHERE m.conversation_id=$1 AND m.sender_id<>$2
+          AND m.purged_at IS NULL
+          AND ((mr.message_id IS NULL AND (cm.last_read_at IS NULL OR m.created_at>cm.last_read_at))
+            OR (mr.message_id IS NOT NULL AND mr.read_at IS NULL AND mr.legacy_read=false))`,
+      [c.id, me]);
     const { rows: [last] } = await pool.query(
-      `SELECT id, body, sender_id, created_at FROM messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1`, [c.id]);
-    out.push(threadShape(c, members, me, last, un.n));
+      `SELECT id, body, sender_id, created_at, purged_at, disappear_mode
+         FROM messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1`, [c.id]);
+    if (last && last.purged_at) last.body = '';
+    out.push(threadShape(c, members, me, last, un.n,
+      await aliasesFor(me, members.map((m) => m.user_id))));
   }
   res.json({ threads: out });
 }));
@@ -137,33 +274,139 @@ router.post('/threads', ah(async (req, res) => {
 }));
 
 // ---- create a group (creator + up to 7 friends; blocks respected) --------
+// v84: creation is now idempotent and atomic.
+//  * The client sends one `client_id` per compose session; a double-click or a
+//    retried request returns the ORIGINAL group instead of a twin.
+//  * Conversation + all membership rows are written in ONE transaction, so a
+//    group can never exist with a partial member list.
+//  * As a second safety net, an identical (same name, same member set) group
+//    created by the same user in the last minute is returned instead of
+//    duplicated.
 router.post('/threads/group', ah(async (req, res) => {
   const me = req.user.id;
   const name = String((req.body || {}).name || '').trim().slice(0, 60);
-  const ids = [...new Set((req.body || {}).member_ids || [])].filter((x) => UUID.test(x) && x !== me).slice(0, 7);
+  const clientId = String((req.body || {}).client_id || '').slice(0, 80) || null;
+  const ids = [...new Set(((req.body || {}).member_ids || []).map(String))]
+    .filter((x) => UUID.test(x) && x !== me).slice(0, 7);
   if (!name) throw new HttpError(400, 'Give the group a name.');
   if (ids.length < 1) throw new HttpError(400, 'Add at least one more member.');
   for (const id of ids) {
     if (!(await areFriends(me, id))) throw new HttpError(403, 'Group members must be your friends.');
     if (await blockedPair(me, id)) throw new HttpError(403, 'Messaging is unavailable between you two.');
   }
-  const c = (await pool.query(
-    `INSERT INTO conversations (is_group, name, created_by) VALUES (true,$1,$2) RETURNING id`, [name, me])).rows[0];
-  await pool.query(
-    `INSERT INTO conversation_members (conversation_id,user_id) VALUES ($1,$2)`, [c.id, me]);
-  for (const id of ids)
-    await pool.query(`INSERT INTO conversation_members (conversation_id,user_id) VALUES ($1,$2)`, [c.id, id]);
-  res.status(201).json({ id: c.id });
+  const existed = async (id) =>
+    (await pool.query(`SELECT id, name FROM conversations WHERE id=$1 AND is_group`, [id])).rows[0];
+
+  if (clientId) {
+    const { rows } = await pool.query(
+      `SELECT id, name FROM conversations WHERE created_by=$1 AND client_id=$2 AND is_group`, [me, clientId]);
+    if (rows[0]) return res.status(200).json({ id: rows[0].id, deduped: true });
+  }
+  const { rows: twin } = await pool.query(
+    `SELECT c.id, c.name FROM conversations c
+      WHERE c.is_group AND c.created_by = $1 AND c.name = $2
+        AND c.created_at > now() - interval '60 seconds'
+        AND (SELECT array_agg(cm.user_id ORDER BY cm.user_id) FROM conversation_members cm
+              WHERE cm.conversation_id = c.id)
+            = (SELECT array_agg(x ORDER BY x) FROM unnest($3::uuid[] || ARRAY[$1]::uuid[]) AS x)
+      ORDER BY c.created_at DESC LIMIT 1`, [me, name, ids]);
+  if (twin[0]) return res.status(200).json({ id: twin[0].id, deduped: true });
+
+  const db = await pool.connect();
+  let created;
+  try {
+    await db.query('BEGIN');
+    const ins = await db.query(
+      `INSERT INTO conversations (is_group, name, created_by, client_id) VALUES (true,$1,$2,$3)
+       ON CONFLICT (created_by, client_id) WHERE is_group AND client_id IS NOT NULL DO NOTHING
+       RETURNING id`, [name, me, clientId]);
+    if (!ins.rows[0]) {
+      // Lost a race with an identical in-flight create — reuse the winner.
+      await db.query('ROLLBACK');
+      const { rows } = await pool.query(
+        `SELECT id FROM conversations WHERE created_by=$1 AND client_id=$2 AND is_group`, [me, clientId]);
+      if (rows[0]) return res.status(200).json({ id: rows[0].id, deduped: true });
+      throw new HttpError(409, 'Could not create the group — please try again.');
+    }
+    created = ins.rows[0];
+    // One statement, ON CONFLICT: the creator can never be added twice and a
+    // duplicate member id can never create a duplicate membership row.
+    await db.query(
+      `INSERT INTO conversation_members (conversation_id, user_id)
+       SELECT $1, x FROM unnest($2::uuid[] || $3::uuid[]) AS x
+       ON CONFLICT (conversation_id, user_id) DO NOTHING`, [created.id, [me], ids]);
+    await db.query('COMMIT');
+  } catch (err) {
+    try { await db.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { db.release(); }
+  const fresh = await existed(created.id);
+  res.status(201).json({ id: created.id, name: fresh ? fresh.name : name });
+}));
+
+// ---- v84: add participants to a group I belong to ------------------------
+// Server-enforced: group only, members only, friends of the ADDER only, blocks
+// honoured, ≤ 8 members total, ON CONFLICT so a repeat never duplicates a
+// membership or re-notifies an existing member. New members get receipts only
+// for messages sent after they join (their message_receipts rows start at the
+// next send), so they are never asked to read history they cannot see.
+router.post('/threads/:id/members', ah(async (req, res) => {
+  const me = req.user.id, id = req.params.id;
+  await assertMember(me, id);
+  const { rows: [conv] } = await pool.query(`SELECT id, is_group, name FROM conversations WHERE id=$1`, [id]);
+  if (!conv) throw new HttpError(404, 'Thread not found.');
+  if (!conv.is_group) throw new HttpError(400, 'Only group chats take new members.');
+  const ids = [...new Set(((req.body || {}).member_ids || []).map(String))]
+    .filter((x) => UUID.test(x) && x !== me);
+  if (!ids.length) throw new HttpError(400, 'Choose at least one friend to add.');
+  const current = await memberRows(id);
+  const have = new Set(current.map((m) => String(m.user_id)));
+  const fresh = ids.filter((x) => !have.has(x));
+  if (!fresh.length) throw new HttpError(409, 'Those friends are already in this group.');
+  if (current.length + fresh.length > 8)
+    throw new HttpError(409, `Groups hold up to 8 people (${current.length} already in).`);
+  for (const fid of fresh) {
+    if (!(await areFriends(me, fid))) throw new HttpError(403, 'You can only add your own friends.');
+    if (await blockedPair(me, fid)) throw new HttpError(403, 'Messaging is unavailable between you two.');
+  }
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query(
+      `INSERT INTO conversation_members (conversation_id, user_id)
+       SELECT $1, x FROM unnest($2::uuid[]) AS x
+       ON CONFLICT (conversation_id, user_id) DO NOTHING`, [id, fresh]);
+    await db.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [id]);
+    await db.query('COMMIT');
+  } catch (err) {
+    try { await db.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { db.release(); }
+  const after = await memberRows(id);
+  const meRow = after.find((m) => m.user_id === me) || {};
+  for (const m of after) {
+    if (String(m.user_id) === String(me)) continue;
+    rt.sendToUser(m.user_id, { type: 'chat.members', thread_id: id, conversation_id: id,
+      name: conv.name, members: after.map((x) => ({ id: x.user_id, username: x.username, display_name: x.display_name })) });
+  }
+  for (const fid of fresh)
+    notifyUser(fid, 'message', { thread_id: id, from_username: meRow.username,
+      preview: `${meRow.display_name || meRow.username || 'Someone'} added you to ${conv.name}`, actor: me });
+  res.json({ ok: true, added: fresh.length,
+    members: after.map((m) => ({ id: m.user_id, username: m.username, display_name: m.display_name })) });
 }));
 
 // ---- thread meta ----------------------------------------------------------
 router.get('/threads/:id', ah(async (req, res) => {
   await assertMember(req.user.id, req.params.id);
   const { rows: [c] } = await pool.query(`SELECT * FROM conversations WHERE id=$1`, [req.params.id]);
-  res.json(threadShape(c, await memberRows(c.id), req.user.id, null, 0));
+  const members = await memberRows(c.id);
+  res.json({ ...threadShape(c, members, req.user.id, null, 0,
+      await aliasesFor(req.user.id, members.map((m) => m.user_id))),
+    prefs: { disappear: (await messagePrefs(req.user.id)).disappear } });
 }));
 
-// ---- message page (cursor = created_at) + mark read -----------------------
+// ---- message page (cursor = created_at; fetching history is not a read ACK) ----
 router.get('/threads/:id/messages', ah(async (req, res) => {
   const me = req.user.id, id = req.params.id;
   await assertMember(me, id);
@@ -172,18 +415,32 @@ router.get('/threads/:id/messages', ah(async (req, res) => {
   if (req.query.before) { args.push(req.query.before); where = ` AND m.created_at < $3::timestamptz`; }
   const { rows } = await pool.query(
     `SELECT m.id, m.body, m.sender_id, m.created_at, m.edited_at, m.payload_type, m.payload, m.reply_to_id,
+            m.disappear_mode, m.expires_at, m.purged_at,
             r.body AS reply_body, ru.username AS reply_username, (s.message_id IS NOT NULL) AS saved,
             u.username, u.display_name, up.avatar_storage_key, up.updated_at
        FROM messages m JOIN users u ON u.id = m.sender_id LEFT JOIN user_profiles up ON up.user_id = u.id
        LEFT JOIN messages r ON r.id = m.reply_to_id LEFT JOIN users ru ON ru.id = r.sender_id
        LEFT JOIN saved_messages s ON s.message_id = m.id AND s.user_id = $2
       WHERE m.conversation_id = $1 ${where}
+        AND m.purged_at IS NULL
+        AND (m.expires_at IS NULL OR m.expires_at > now())
       ORDER BY m.created_at DESC LIMIT 51`, args);
   const hasMore = rows.length > 50;
   const page = rows.slice(0, 50).reverse();
-  await pool.query(
-    `UPDATE conversation_members SET last_read_at = now() WHERE conversation_id=$1 AND user_id=$2`, [id, me]);
-  res.json({ messages: page, has_more: hasMore,
+  const statuses = await receiptStatusMap(pool, page.map((m) => m.id));
+  const messages = page.map((m) => ({
+    ...m,
+    // Receipts are private to the sender; everyone else sees no status field.
+    delivery_status: String(m.sender_id) === String(me) ? (statuses.get(String(m.id)) || 'sent') : null,
+    // Countdown hint only — the SERVER decides expiry; the client never runs a
+    // timer that could disagree with it.
+    disappear_mode: m.disappear_mode || null,
+    expires_at: m.expires_at || null,
+  }));
+  // Merely fetching history is not a read receipt. The client separately
+  // acknowledges delivery after render and read only after the bubble stays
+  // visible in the open conversation.
+  res.json({ messages, has_more: hasMore,
     next_before: hasMore ? page[0].created_at : null });
 }));
 
@@ -257,7 +514,9 @@ router.post('/threads/:id/messages', ah(async (req, res) => {
       `SELECT id, created_at, payload_type, payload, reply_to_id FROM messages
         WHERE conversation_id = $1 AND sender_id = $2 AND client_id = $3`, [id, me, clientId]);
     if (dup[0]) {
+      const statuses = await receiptStatusMap(pool, [dup[0].id]);
       return res.status(200).json({ id: dup[0].id, created_at: dup[0].created_at, deduped: true,
+        delivery_status: statuses.get(String(dup[0].id)) || 'sent',
         payload_type: dup[0].payload_type, payload: dup[0].payload,
         reply_to: dup[0].reply_to_id ? { id: dup[0].reply_to_id } : null });
     }
@@ -279,15 +538,54 @@ router.post('/threads/:id/messages', ah(async (req, res) => {
     if (!rr.rows[0]) throw new HttpError(404, 'Reply target not found in this conversation.');
     replyTo = rr.rows[0];
   }
-  const { rows: [msg] } = await pool.query(
-    `INSERT INTO messages (conversation_id, sender_id, body, payload_type, payload, reply_to_id, client_id) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at`,
-    [id, me, body, share ? share.type : null, share ? JSON.stringify(share.payload) : null, replyTo ? replyTo.id : null, clientId]);
-  await pool.query(`UPDATE conversations SET updated_at = now() WHERE id=$1`, [id]);
-  const wire = { id: msg.id, body, sender_id: me, created_at: msg.created_at, payload_type: share ? share.type : null, payload: share ? share.payload : null, reply_to: replyTo ? { id: replyTo.id, username: replyTo.username, body: replyTo.body } : null };
+  // Persist the message and its recipient receipt rows atomically. An offline
+  // recipient therefore remains pending (no delivered_at) across restarts.
+  // v84 disappearing messages: the SENDER's current mode is snapshotted onto
+  // this message. '24h' gets a hard server-side expires_at now; 'view' stays
+  // open until every remaining recipient has a read receipt.
+  const senderMode = (await messagePrefs(me)).disappear;
+  const sentAt = new Date();
+  const expiresAt = disappear.expiryFor(senderMode, sentAt);
+  const db = await pool.connect();
+  let msg;
+  try {
+    await db.query('BEGIN');
+    const inserted = await db.query(
+      `INSERT INTO messages (conversation_id, sender_id, body, payload_type, payload, reply_to_id, client_id,
+                             disappear_mode, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, created_at`,
+      [id, me, body, share ? share.type : null, share ? JSON.stringify(share.payload) : null,
+        replyTo ? replyTo.id : null, clientId, senderMode, expiresAt]);
+    msg = inserted.rows[0];
+    await db.query(
+      `INSERT INTO message_receipts (message_id, recipient_id)
+       SELECT $1, cm.user_id FROM conversation_members cm
+        WHERE cm.conversation_id=$2 AND cm.user_id<>$3
+       ON CONFLICT (message_id, recipient_id) DO NOTHING`, [msg.id, id, me]);
+    await db.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [id]);
+    await db.query('COMMIT');
+  } catch (err) {
+    try { await db.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally {
+    db.release();
+  }
+  const wire = { id: msg.id, body, sender_id: me, client_id: clientId, delivery_status: 'sent',
+    created_at: msg.created_at, payload_type: share ? share.type : null, payload: share ? share.payload : null,
+    disappear_mode: senderMode, expires_at: expiresAt ? expiresAt.toISOString() : null,
+    reply_to: replyTo ? { id: replyTo.id, username: replyTo.username, body: replyTo.body } : null };
   const meRow = members.find((m) => m.user_id === me);
+  // Fan out the canonical server message to the sender's other signed-in
+  // devices too. The originating device reconciles this echo with its pending
+  // client_id; duplicate WebSocket/HTTP acknowledgements remain idempotent.
+  const senderMessage = { ...wire, sender: { id: me, username: meRow.username,
+    display_name: meRow.display_name, avatar_url: av(meRow) } };
+  rt.sendToUser(me, { type: 'chat.message', thread_id: id, message: senderMessage });
+  const recipientWire = { ...wire }; delete recipientWire.client_id;
   for (const m of members) {
     if (m.user_id === me) continue;
-    rt.sendToUser(m.user_id, { type: 'chat.message', thread_id: id, message: { ...wire, sender: { id: me, username: meRow.username, display_name: meRow.display_name, avatar_url: av(meRow) } } });
+    rt.sendToUser(m.user_id, { type: 'chat.message', thread_id: id,
+      message: { ...recipientWire, sender: senderMessage.sender } });
     // v81 phase 8: the persistent message notification honours the
     // recipient's own toggle (default ON). The realtime push above is not a
     // notification — the client gates toast/sound on the same prefs.
@@ -295,7 +593,12 @@ router.post('/threads/:id/messages', ah(async (req, res) => {
       notifyUser(m.user_id, 'message', { thread_id: id, from_username: meRow.username, preview: body.slice(0, 80), actor: me });
     }
   }
-  res.status(201).json({ id: msg.id, created_at: msg.created_at, payload_type: share ? share.type : null, payload: share ? share.payload : null, reply_to: wire.reply_to });
+  const statuses = await receiptStatusMap(pool, [msg.id]);
+  res.status(201).json({ id: msg.id, created_at: msg.created_at,
+    delivery_status: statuses.get(String(msg.id)) || 'sent',
+    payload_type: share ? share.type : null, payload: share ? share.payload : null,
+    disappear_mode: senderMode, expires_at: expiresAt ? expiresAt.toISOString() : null,
+    reply_to: wire.reply_to });
 }));
 
 // ---- v77: personal chat saves (any member may save; purely personal) --------
@@ -351,13 +654,55 @@ router.delete('/threads/:id/messages/:mid', ah(async (req, res) => {
   res.json({ ok: true });
 }));
 
-// ---- mark read (also happens on every page fetch) -------------------------
+// ---- message delivery/read receipts --------------------------------------
+function publishReceiptChanges(threadId, statuses) {
+  for (const item of statuses || []) {
+    rt.sendToUser(item.sender_id, {
+      type: 'chat.receipt', thread_id: threadId,
+      message_id: item.message_id, status: item.status,
+    });
+  }
+}
+router.post('/threads/:id/receipts/delivered', ah(async (req, res) => {
+  const result = await acknowledgeReceipts(req.user.id, req.params.id,
+    (req.body || {}).message_ids, 'delivered');
+  publishReceiptChanges(req.params.id, result.statuses);
+  res.json({ ok: true, updated: result.updated,
+    statuses: result.statuses.map(({ message_id, status }) => ({ message_id, status })) });
+}));
+// v84: after a read ack, settle 'view'-mode messages that every remaining
+// recipient has now seen, purge anything due, and tell every member so open
+// threads drop the content immediately (no client-side timer decides this).
+async function settleDisappearing(threadId, messageIds) {
+  let purged = [];
+  try {
+    if (messageIds && messageIds.length) await disappear.expireFullyViewed(pool, threadId, messageIds);
+    purged = (await disappear.purgeExpired(pool)).filter((r) => String(r.conversation_id) === String(threadId));
+  } catch (err) {
+    console.error('[disappear] settle failed:', err.message);
+    return [];
+  }
+  if (!purged.length) return [];
+  const members = await memberRows(threadId);
+  for (const m of members)
+    for (const row of purged)
+      rt.sendToUser(m.user_id, { type: 'chat.disappear', thread_id: threadId, message_id: row.id });
+  return purged.map((r) => r.id);
+}
 router.post('/threads/:id/read', ah(async (req, res) => {
-  await assertMember(req.user.id, req.params.id);
-  await pool.query(
-    `UPDATE conversation_members SET last_read_at = now() WHERE conversation_id=$1 AND user_id=$2`,
-    [req.params.id, req.user.id]);
-  res.json({ ok: true });
+  // A bodyless legacy call is intentionally a no-op: opening/fetching a thread
+  // is not proof that any particular message entered the recipient's viewport.
+  const messageIds = (req.body || {}).message_ids;
+  if (messageIds === undefined) {
+    await assertMember(req.user.id, req.params.id);
+    return res.json({ ok: true, updated: 0, statuses: [] });
+  }
+  const result = await acknowledgeReceipts(req.user.id, req.params.id, messageIds, 'read');
+  publishReceiptChanges(req.params.id, result.statuses);
+  const disappeared = await settleDisappearing(req.params.id, messageIds);
+  res.json({ ok: true, updated: result.updated,
+    disappeared,
+    statuses: result.statuses.map(({ message_id, status }) => ({ message_id, status })) });
 }));
 
 // ===========================================================================

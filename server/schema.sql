@@ -1781,3 +1781,64 @@ CREATE TABLE public.user_message_prefs (
 );
 CREATE UNIQUE INDEX uq_mm_team_invite_open ON public.notifications (user_id, (payload->>'from_user_id'))
     WHERE type = 'mm_team_invite' AND payload->>'handled' IS NULL;
+
+-- v82: durable per-message receipts. A NULL timestamp is an honest pending state.
+-- Placed at EOF with the other late DDL: it references public.users and
+-- public.messages, which a pg_dump-ordered schema only creates further down.
+CREATE TABLE public.message_receipts (
+    message_id uuid NOT NULL REFERENCES public.messages(id) ON DELETE CASCADE,
+    recipient_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    delivered_at timestamp with time zone,
+    read_at timestamp with time zone,
+    -- Snapshot of the old unread cursor only; never counts as a delivery/read receipt.
+    legacy_read boolean DEFAULT false NOT NULL,
+    CONSTRAINT message_receipts_pkey PRIMARY KEY (message_id, recipient_id),
+    CONSTRAINT ck_message_receipt_read_requires_delivery
+      CHECK ((read_at IS NULL) OR (delivered_at IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_message_receipts_recipient_unread
+    ON public.message_receipts (recipient_id, message_id) WHERE (read_at IS NULL AND legacy_read = false);
+
+-- v84: disappearing messages + private friend names + idempotent group create.
+-- Additive only; the runtime migration steps make the same changes on an
+-- existing database, so this block is a no-op there.
+ALTER TABLE public.user_message_prefs ADD COLUMN IF NOT EXISTS msg_disappear text NOT NULL DEFAULT 'never';
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS disappear_mode text;
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS expires_at timestamp with time zone;
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS purged_at timestamp with time zone;
+CREATE INDEX IF NOT EXISTS idx_messages_expiry ON public.messages (expires_at)
+    WHERE purged_at IS NULL AND expires_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS public.friend_aliases (
+    owner_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    friend_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    alias text NOT NULL,
+    updated_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT friend_aliases_pkey PRIMARY KEY (owner_id, friend_id),
+    CONSTRAINT ck_friend_alias_not_self CHECK (owner_id <> friend_id),
+    CONSTRAINT ck_friend_alias_length CHECK (char_length(alias) BETWEEN 1 AND 40));
+ALTER TABLE public.conversations ADD COLUMN IF NOT EXISTS client_id text;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_group_client_id ON public.conversations (created_by, client_id)
+    WHERE is_group AND client_id IS NOT NULL;
+
+-- A purged (disappeared) message keeps its row for ordering, replies and
+-- receipts, but its body is emptied. The shipped 1..4000 CHECK rejects that, so
+-- it is replaced here by the same rule plus one explicit exception: an empty
+-- body is legal only when purged_at is set. This lives in the bootstrap file as
+-- well as in the runtime migration because a deployment that runs the app under
+-- the documented least-privilege (DML-only) role cannot execute DDL at boot —
+-- without this, every purge would violate the old constraint and expired
+-- content would never actually be deleted.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='messages_body_check') THEN
+    ALTER TABLE public.messages DROP CONSTRAINT messages_body_check;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='ck_messages_body_purge_aware') THEN
+    ALTER TABLE public.messages ADD CONSTRAINT ck_messages_body_purge_aware
+      CHECK ((purged_at IS NOT NULL AND char_length(body) <= 4000)
+          OR (char_length(body) BETWEEN 1 AND 4000));
+  END IF;
+END $$;
+
+-- A room can be explicitly CANCELLED (Arena-wide match cleanup). Present in the
+-- bootstrap too, for the same DML-only reason.
+ALTER TYPE public.room_status ADD VALUE IF NOT EXISTS 'cancelled';

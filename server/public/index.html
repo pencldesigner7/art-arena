@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="aa-ui-version" content="76">
+<meta name="aa-ui-version" content="78">
 <title>Art Arena</title>
 <link rel="icon" type="image/png" sizes="256x256" href="/favicon.png?v=art-arena-mark-3">
 <script>
@@ -545,6 +545,7 @@ try {
   body[data-ptheme="glowing"] #drawer-nav button:hover { background-color:rgba(var(--pink-rgb),.08); border-color:rgba(var(--pink-rgb),.35); color:var(--text); }
   body[data-ptheme="glowing"] #drawer-nav button.active { background-color:rgba(var(--pink-rgb),.12); border-color:var(--pink); color:var(--text); box-shadow:0 0 10px -3px rgba(var(--pink-rgb),.55); } /* v68: the active nav row gets the neon accent */
   body[data-ptheme="glowing"] #drawer-nav button.active svg { color:var(--pink); filter:drop-shadow(0 0 5px rgba(var(--pink-rgb),.9)) drop-shadow(0 0 12px rgba(var(--pink-rgb),.5)); }
+  body[data-ptheme="glowing"] #drawer-nav button.active > .aa-icon-mask { --aa-icon-paint:var(--pink); filter:drop-shadow(0 0 5px rgba(var(--pink-rgb),.9)) drop-shadow(0 0 12px rgba(var(--pink-rgb),.5)); }
   body[data-ptheme="glowing"] .room-ctxmenu button, body[data-ptheme="glowing"] .notif-actions button.secondary { box-shadow:none; }
   /* v81 phase 16: the old focus style wrapped the field in a glowing
      RECTANGLE (a hard neon box around the text input). Focus stays clearly
@@ -673,9 +674,8 @@ try {
   body[data-ptheme="magazine"] .dest-ico svg { background:var(--surface); border:1.5px solid var(--text); box-shadow:2px 2px 0 rgba(35,33,29,.28); padding:5px; transform:rotate(-2deg); }
 
   /* ---- v56: the THREE HOMEPAGE main actions (Battle / Join / Create) get
-       the same theme-aware treatment. The icons hardcode stroke=url(#aa-grad);
-       CSS stroke overrides that presentation attribute, so the accent
-       follows the active theme. Contrast rules stay identical to dest-ico. ---- */
+       the same theme-aware treatment. Battle retains its SVG; Create/Join
+       use alpha masks painted to match the former gradient/theme stroke. ---- */
   body[data-ptheme] .hc-ico > svg { stroke: var(--pink); }
   body[data-ptheme="flame"] .hc-ico { filter:drop-shadow(0 0 10px rgba(var(--pink-rgb),.5)); }
   body[data-ptheme="cloud"] .hc-ico > svg { background:radial-gradient(circle, rgba(255,255,255,.92) 0 60%, transparent 61%); border-radius:50%; }
@@ -686,6 +686,17 @@ try {
   body[data-ptheme="graffiti"] .home-card .hc-chev svg { stroke: #000000 !important; color: #000000 !important; }
   body[data-ptheme="glowing"] .hc-ico { filter:drop-shadow(0 0 12px rgba(var(--pink-rgb),.65)); }
   body[data-ptheme="magazine"] .hc-ico > svg { background:var(--surface); border:1.5px solid var(--text); box-shadow:2px 2px 0 rgba(35,33,29,.28); padding:5px; transform:rotate(-2deg); }
+  /* PNG replacements for the Create and Join cards mirror the legacy SVG
+     paint behavior above: exact default aa-grad; themed solid accents; the
+     existing Flame/Graffiti ink exceptions and Cloud/Magazine/Pixel plates. */
+  body[data-ptheme="flame"] .home-card .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="flame"] .home-card:hover .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="flame"] .home-card:active .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="flame"] .home-card:focus-visible .hc-ico > .aa-home-action-icon { --aa-icon-paint:#1d0e02; }
+  body[data-ptheme="magazine"] .home-card .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="magazine"] .home-card:hover .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="magazine"] .home-card:active .hc-ico > .aa-home-action-icon,
+  body[data-ptheme="magazine"] .home-card:focus-visible .hc-ico > .aa-home-action-icon { --aa-icon-paint:var(--pink); background:var(--surface); border-color:var(--text); }
 
   /* ---- v55: Animations OFF — motion stops, visuals stay ---- */
   html[data-anim="off"] *, html[data-anim="off"] *::before, html[data-anim="off"] *::after {
@@ -873,11 +884,20 @@ try {
   .fr-info { flex:1; min-width:0; }
   .fr-name { font-weight:800; font-size:14.5px; overflow-wrap:anywhere; }
   .fr-name .muted { display:block; font-size:12px; }
+  /* v84: the name line + its rename chip share one shrinkable flex line, so
+     the chip is never overlapped by the status line below it. */
+  .fr-nameline { display:inline-flex; align-items:center; gap:6px; max-width:100%; min-width:0; vertical-align:middle; }
+  .fr-shown { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fr-name .fr-rename { position:relative; z-index:2; flex:0 0 auto; margin:0; padding:0 5px; min-height:0;
+    font-size:11px; line-height:1.5; border-radius:6px; }
+  .fr-realname { display:inline !important; }
   .fr-info { min-width:110px; }
   .fr-sub { color:var(--muted); font-size:12px; margin-top:1px; }
   .fr-actions { display:flex; gap:6px; flex:0 0 auto; flex-wrap:wrap; justify-content:flex-end; }
   .fr-actions button { margin:0; padding:7px 10px; font-size:12px; border-radius:8px; white-space:nowrap; }
   .fr-actions .mini { padding:6px 9px; }
+  /* v84: on phones the invite label shortens so the friend's NAME keeps room */
+  .fr-lab-short { display:none; }
   .fr-row.picked { border-color:var(--pink); background:rgba(var(--pink-rgb),.06); }
   .team-board { display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:stretch; }
   .team-col-title { font-size:11.5px; font-weight:800; letter-spacing:1.5px; margin-bottom:8px; }
@@ -905,12 +925,25 @@ try {
   @media (max-width:520px) {
     .fr-row { flex-wrap:nowrap; gap:9px; padding:8px 10px; }
     .fr-row .fr-ava { width:40px; height:40px; }
-    .fr-info { display:flex; align-items:baseline; gap:7px; min-width:0; }
-    .fr-name { flex:0 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    /* v84: centre-aligned (not baseline) so the inline rename chip and the
+       status line can never overlap each other's hit area. */
+    .fr-info { display:flex; align-items:center; gap:7px; min-width:0; }
+    .fr-name { flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     /* the @handle normally drops under the name (Friends-page rule) — in
        the one-line mobile row it must sit beside the name instead */
     .fr-name .muted { display:inline; font-size:11px; }
     .fr-sub { flex:0 0 auto; margin:0; white-space:nowrap; }
+    /* v84: the row must always show the NAME (including my private one). On a
+       phone the @handle and the Online/Offline word give up their space to it —
+       presence is still visible as the coloured dot on the avatar — and the
+       info block keeps a floor instead of collapsing to 0 wide. */
+    .fr-name > .muted { display:none; }
+    .fr-sub { display:none; }
+    .fr-info { flex:1 1 auto; min-width:84px; }
+    .fr-name { min-width:0; }
+    .fr-actions button { padding:6px 6px; font-size:11px; }
+    .fr-lab-long { display:none; }
+    .fr-lab-short { display:inline; }
     .fr-actions { width:auto; flex:0 0 auto; flex-wrap:nowrap; justify-content:flex-end; }
     .fr-actions button { padding:6px 8px; font-size:11.5px; }
   }
@@ -2292,6 +2325,7 @@ try {
   .list-row { display:flex; align-items:center; gap:12px; width:100%; background:none; border:0; color:var(--text); font:inherit; font-size:15px; font-weight:600; padding:15px 16px; margin:0; cursor:pointer; text-align:left; }
   .list-row:hover { background:rgba(var(--purple-rgb),.08); }
   .list-row svg { color:var(--pink); flex:0 0 auto; }
+  .list-row > .aa-mask-saved-artwork { color:var(--pink); flex:0 0 auto; }
   .list-row .chev { margin-left:auto; color:var(--pink); display:inline-flex; }
   /* v48: restored verbatim from the original Profile page — the Edit
      Profile pill in the profile header (toggles the edit panel). */
@@ -2367,6 +2401,7 @@ try {
   /* v38 (dashboard reference): the active row is a pink-outlined card */
   #drawer-nav button.active { border-color:var(--pink); background:rgba(var(--pink-rgb),.1); color:var(--text); }
   #drawer-nav button.active svg { color:var(--pink); }
+  #drawer-nav button.active > .aa-icon-mask { --aa-icon-paint:var(--pink); }
   .drawer-divider { height:1px; background:var(--line); margin:8px 4px; flex:0 0 auto; }
   .drawer-logout { display:flex; align-items:center; justify-content:flex-start; gap:10px; padding-left:12px; }
   /* v42: dedicated space for Log Out — a distinct account action sitting
@@ -2385,13 +2420,18 @@ try {
   .about-wrap { display:flex; flex-direction:column; align-items:center; gap:14px; margin-top:10px; text-align:center; }
   .about-logo { height:56px; width:auto; display:block; }
   .about-line { margin:0; max-width:340px; }
-  /* --- bottom nav: line icons + pink active underline (mockup) --- */
+  /* --- bottom nav: theme-aware icon glyphs + pink active underline --- */
   #bottom-nav { padding-bottom:env(safe-area-inset-bottom,0px); }
   #bottom-nav button.tab { border-top:0; padding:10px 4px 8px; font-size:10px; letter-spacing:1.5px; text-transform:uppercase; gap:4px; }
   #bottom-nav button.tab .ico { font-size:22px; display:inline-flex; }
+  #bottom-nav button.tab .tab-label { line-height:1; }
   #bottom-nav button.tab::after { content:''; width:26px; height:2px; border-radius:2px; background:transparent; }
   #bottom-nav button.tab.active { color:var(--pink); border-top-color:transparent; }
   #bottom-nav button.tab.active::after { background:var(--pink); }
+  @media (max-width:380px) {
+    #bottom-nav button.tab { min-width:0; padding-left:2px; padding-right:2px; font-size:9px; letter-spacing:.7px; }
+    #bottom-nav button.tab .tab-label { white-space:nowrap; }
+  }
   /* --- homepage (arena home = the main screen) --- */
   .home-view { background:transparent; border:0; border-radius:0; padding:6px 0 0; text-align:center; }
   /* v48: the homepage Rising Lines background - a layer inside the already-
@@ -2415,6 +2455,62 @@ try {
   .home-card { display:flex; align-items:center; gap:14px; width:100%; margin:0; padding:17px 18px; background:var(--surface); border:1px solid var(--line); border-radius:14px; color:var(--text); font:inherit; text-align:center; cursor:pointer; transition:border-color .25s ease, transform .25s ease, background-color .25s ease; }
   .home-card:hover { border-color:rgba(var(--pink-rgb),.55); transform:translateY(-2px); background-color:var(--surface-hover); } /* v68: background-color (not the shorthand) so a custom surface wash survives hover */
   .hc-ico { display:inline-flex; flex:0 0 auto; }
+  /* Replacement PNGs are black alpha silhouettes. Paint their alpha masks
+     from currentColor/theme tokens rather than baking in their source black. */
+  .aa-icon-mask {
+    --aa-icon-mask:none;
+    --aa-icon-paint:currentColor;
+    --aa-icon-inset:0px;
+    position:relative; display:inline-block; width:22px; height:22px;
+    flex:0 0 auto; line-height:0; vertical-align:middle;
+  }
+  .aa-icon-mask::before {
+    content:""; position:absolute; inset:var(--aa-icon-inset,0); pointer-events:none;
+    background:var(--aa-icon-paint,currentColor);
+    -webkit-mask-image:var(--aa-icon-mask); mask-image:var(--aa-icon-mask);
+    -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat;
+    -webkit-mask-position:center; mask-position:center;
+    -webkit-mask-size:contain; mask-size:contain;
+  }
+  .aa-mask-create-room { --aa-icon-mask:url("/replacement-icons/create-room.png"); }
+  .aa-mask-edit-profile { --aa-icon-mask:url("/replacement-icons/edit-profile-pen.png"); }
+  .aa-mask-arena-nav { --aa-icon-mask:url("/replacement-icons/arena-home-navigation.png"); }
+  .aa-mask-profile-nav { --aa-icon-mask:url("/replacement-icons/profile-home-navigation.png"); }
+  .aa-mask-community-nav { --aa-icon-mask:url("/replacement-icons/community-home-navigation.png"); }
+  .aa-mask-join-room { --aa-icon-mask:url("/replacement-icons/join-room.png"); }
+  .aa-mask-saved-artwork { --aa-icon-mask:url("/replacement-icons/saved-artwork.png"); }
+  .aa-mask-chat-sticker { --aa-icon-mask:url("/replacement-icons/chat-sticker-button.png"); }
+  .aa-mask-chat-image { --aa-icon-mask:url("/replacement-icons/add-image-button-chat.png"); }
+  .aa-mask-no-network { --aa-icon-mask:url("/replacement-icons/no-network-wifi.png"); }
+  .aa-mask-chat-appearance { --aa-icon-mask:url("/replacement-icons/chat-appearance-wallpaper.png"); }
+  .aa-nav-icon { width:22px; height:22px; }
+  .aa-msg-appearance-icon { width:17px; height:17px; }
+  .aa-edit-profile-icon { width:16px; height:16px; }
+  .aa-saved-artwork-icon { width:20px; height:20px; }
+  .aa-room-action-icon { width:17px; height:17px; }
+  .create-room-toggle, .room-join-action { display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+  .aa-home-action-icon {
+    width:26px; height:26px;
+    --aa-icon-paint:linear-gradient(135deg,#FF3CAC 0%,#7B2CFF 100%);
+  }
+  body[data-ptheme] .hc-ico > .aa-home-action-icon { --aa-icon-paint:var(--pink); }
+  body[data-ptheme="flame"] .home-card .hc-ico > .aa-home-action-icon { --aa-icon-paint:#1d0e02; }
+  body[data-ptheme="cloud"] .hc-ico > .aa-home-action-icon {
+    background:radial-gradient(circle, rgba(255,255,255,.92) 0 60%, transparent 61%); border-radius:50%;
+  }
+  body[data-ptheme="graffiti"] .hc-ico > .aa-home-action-icon {
+    border:2px solid var(--pink); border-radius:48% 52% 46% 54%; padding:4px; --aa-icon-inset:4px;
+  }
+  body[data-ptheme="graffiti"] .home-card .hc-ico > .aa-home-action-icon {
+    --aa-icon-paint:#000000; border-color:#000000 !important;
+  }
+  body[data-ptheme="pixel"] .hc-ico > .aa-home-action-icon {
+    border:3px solid var(--pink); border-radius:0; padding:4px; --aa-icon-inset:4px;
+  }
+  body[data-ptheme="magazine"] .hc-ico > .aa-home-action-icon {
+    --aa-icon-paint:var(--pink); background:var(--surface); border:1.5px solid var(--text);
+    box-shadow:2px 2px 0 rgba(35,33,29,.28); padding:5px; transform:rotate(-2deg); --aa-icon-inset:5px;
+  }
   .hc-label { flex:1; font-weight:700; font-size:14px; letter-spacing:2.5px; text-transform:uppercase; }
   .hc-chev { display:inline-flex; color:var(--pink); flex:0 0 auto; }
   .live-block { margin-top:30px; text-align:left; }
@@ -2634,7 +2730,9 @@ try {
     border-top-color:var(--pink); animation:aa-spin .9s linear infinite; }
   @keyframes aa-spin { to { transform:rotate(360deg); } }
   #aa-entry .aa-net-err { color:var(--danger-tx); background:var(--danger-bg); border:1px solid var(--danger-bd);
-    padding:8px 12px; border-radius:10px; }
+    padding:8px 12px; border-radius:10px; display:inline-flex; align-items:center; gap:8px; text-align:left; max-width:86vw; box-sizing:border-box; }
+  #aa-entry .aa-net-err .aa-mask-no-network { width:22px; height:22px; color:currentColor; }
+  #aa-entry .aa-net-err > span:last-child { min-width:0; overflow-wrap:anywhere; }
   @media(prefers-reduced-motion:reduce) { #aa-entry.aa-exit { animation-duration:.1s; } #aa-entry img { animation:none; } #aa-entry .aa-spin { animation-duration:1.6s; } }
 </style>
 <link rel="stylesheet" href="/premium-themes.css?v=3">
@@ -2665,7 +2763,7 @@ try {
 })();
 </script>
 
-<div id="aa-entry" aria-hidden="true"><img src="/favicon.png?v=art-arena-mark-3" alt=""><div class="aa-net" id="aa-net" hidden><span class="aa-spin" aria-hidden="true"></span><span id="aa-net-msg">Checking connection…</span><span class="aa-net-err" id="aa-net-err" hidden>No network connection. Please check your connection and try again.</span></div></div>
+<div id="aa-entry" aria-hidden="true"><img src="/favicon.png?v=art-arena-mark-3" alt=""><div class="aa-net" id="aa-net" hidden><span class="aa-spin" aria-hidden="true"></span><span id="aa-net-msg">Checking connection…</span><span class="aa-net-err" id="aa-net-err" hidden><span class="aa-icon-mask aa-mask-no-network" aria-hidden="true"></span><span>No network connection. Please check your connection and try again.</span></span></div></div>
 <script>
 (() => {
   const entry = document.getElementById('aa-entry');
@@ -3098,12 +3196,12 @@ try {
         <span class="hc-chev"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span>
       </button>
       <button type="button" class="home-card" data-home="join">
-        <span class="hc-ico"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="url(#aa-grad)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3" width="17" height="18" rx="2.5"/><circle cx="10" cy="10.5" r="2.2"/><path d="M6.7 16.8c.4-2 1.8-3.1 3.3-3.1s2.9 1.1 3.3 3.1"/><circle cx="15.8" cy="11.6" r="1.6"/><path d="M15.3 15.9c.4-.8 1.1-1.2 1.9-1.2.9 0 1.6.5 2 1.2"/></svg></span>
+        <span class="hc-ico"><span class="aa-icon-mask aa-home-action-icon aa-mask-join-room" aria-hidden="true"></span></span>
         <span class="hc-label">Join room</span>
         <span class="hc-chev"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span>
       </button>
       <button type="button" class="home-card" data-home="create">
-        <span class="hc-ico"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="url(#aa-grad)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4.5"/><line x1="12" y1="9" x2="12" y2="15"/><line x1="9" y1="12" x2="15" y2="12"/></svg></span>
+        <span class="hc-ico"><span class="aa-icon-mask aa-home-action-icon aa-mask-create-room" aria-hidden="true"></span></span>
         <span class="hc-label">Create room</span>
         <span class="hc-chev"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span>
       </button>
@@ -3184,15 +3282,7 @@ try {
   <div id="friend-offline-modal" class="time-modal-backdrop hidden">
     <div class="time-modal" role="dialog" aria-modal="true" aria-labelledby="fom-title" style="width:min(400px,100%); text-align:center">
       <div style="display:flex; justify-content:center; margin:8px 0 12px">
-        <svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="#ff3366" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="1" y1="1" x2="23" y2="23" stroke="#ff3366" stroke-width="2.5"/>
-          <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/>
-          <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/>
-          <path d="M10.71 5.05A16 16 0 0 1 22.58 9"/>
-          <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/>
-          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
-          <circle cx="12" cy="20" r="1" fill="#ff3366"/>
-        </svg>
+        <span class="aa-icon-mask aa-mask-no-network" style="width:48px;height:48px;color:#ff3366" aria-hidden="true"></span>
       </div>
       <h3 id="fom-title" style="font-size:18px; margin-bottom:6px">User is Offline</h3>
       <p class="muted" id="fom-sub" style="margin:0 0 16px; font-size:13.5px"></p>
@@ -3471,7 +3561,7 @@ try {
       <p class="join-hint">The host shares a room code with you. Private rooms are never listed — the code IS the key.</p>
       <div class="join-code-row">
         <label>Room code<input id="join-code" maxlength="12" autocomplete="off" placeholder="e.g. 66814 or NEON42" spellcheck="false" style="text-transform:uppercase"></label>
-        <button type="button" id="join-code-btn">Join</button>
+        <button type="button" id="join-code-btn" class="room-join-action"><span class="aa-icon-mask aa-mask-join-room aa-room-action-icon" aria-hidden="true"></span><span>Join</span></button>
       </div>
     </div>
 
@@ -3489,7 +3579,7 @@ try {
   <section id="view-rooms" class="view hidden">
     <div class="room-head">
       <h1>ROOMS</h1>
-      <button type="button" id="btn-toggle-create" class="mini" style="margin:0">+ Create room</button>
+      <button type="button" id="btn-toggle-create" class="mini create-room-toggle" style="margin:0" aria-expanded="false" aria-controls="create-panel"><span class="aa-icon-mask aa-mask-create-room aa-room-action-icon" aria-hidden="true"></span><span>Create room</span></button>
     </div>
     <div class="msg" id="msg-rooms"></div>
 
@@ -3544,7 +3634,7 @@ try {
             <button type="button" class="time-chip time-edit hidden" id="create-time-edit"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 19.5h4L19.6 8.4a2.3 2.3 0 0 0-3.2-3.2L5.3 16.3z"/><path d="m13.5 6.5 3.2 3.2"/></svg> Edit time</button>
           </span>
         </div>
-        <button type="submit">Create room</button>
+        <button type="submit" class="create-room-toggle"><span class="aa-icon-mask aa-mask-create-room aa-room-action-icon" aria-hidden="true"></span><span>Create room</span></button>
       </form>
     </div>
 
@@ -3676,7 +3766,7 @@ try {
       <button type="button" id="btn-start" class="hidden" style="width:100%"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" y1="19" x2="19" y2="13"/><line x1="16" y1="16" x2="20" y2="20"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" y1="14" x2="9" y2="18"/><line x1="7" y1="17" x2="4" y2="20"/></svg> <span id="btn-start-label">Start Battle</span></button>
       <button type="button" id="btn-lock-challenge" class="hidden" style="width:100%"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="9" r="1.1" fill="currentColor" stroke="none"/><circle cx="9" cy="15" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="15" r="1.1" fill="currentColor" stroke="none"/></svg> Lock Challenge</button>
       <button type="button" id="btn-room-invite" class="secondary hidden" style="width:100%"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg> Invite Player</button>
-      <button type="button" id="btn-join" class="secondary hidden" style="width:100%">Join as Player</button>
+      <button type="button" id="btn-join" class="secondary hidden room-join-action" style="width:100%"><span class="aa-icon-mask aa-mask-join-room aa-room-action-icon" aria-hidden="true"></span><span>Join as Player</span></button>
       <button type="button" id="btn-spectate" class="secondary hidden" style="width:100%">Spectate</button>
       <button type="button" id="btn-leave-spec" class="secondary hidden" style="width:100%">Stop spectating</button>
       <button type="button" id="btn-ready" class="secondary hidden" style="width:100%"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.4 2.4 4.8-5.4"/></svg> Ready</button>
@@ -4091,10 +4181,12 @@ try {
           <button id="msg-back" type="button" class="aa-mh-btn" aria-label="Back to conversations">‹</button>
           <span id="msg-thread-av" class="aa-mh-av" aria-hidden="true"></span>
           <b id="msg-thread-title" class="aa-mh-name"></b>
+          <button id="msg-addmembers" type="button" class="aa-mh-btn hidden" aria-label="Add people to this group" title="Add people">＋</button>
           <button id="msg-appearance" type="button" class="aa-mh-btn" aria-label="Chat appearance and wallpaper" title="Chat appearance">
-            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22a10 10 0 1 1 10-10c0 2.2-1.8 3-3 3h-2.5a2.5 2.5 0 0 0-2.5 2.5c0 .6.2 1.1.6 1.5.4.5.4 1.5-.6 2-.6.3-1.3.5-2 .5z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9.5" r="1"/></svg>
+            <span class="aa-icon-mask aa-mask-chat-appearance aa-msg-appearance-icon" aria-hidden="true"></span>
           </button>
         </div>
+        <div id="msg-addbox" class="hidden" style="margin:8px 10px; padding:9px 11px; border:1px solid var(--line); border-radius:12px; background:var(--surface-2); display:flex; flex-direction:column; gap:7px; font-size:13px"></div>
         <!-- v81 phase 9: the wallpaper is a STATIC sibling layer behind the
              scroller — it can never scroll away with the messages. -->
         <div id="msg-scrollwrap">
@@ -4121,13 +4213,13 @@ try {
           <textarea id="msg-input" rows="1" maxlength="4000" placeholder="Send a chat" autocomplete="off" aria-label="Message text"></textarea>
           <span id="msg-cluster" class="aa-cluster" aria-label="Attachment tools">
             <button type="button" id="msg-sticker" class="aa-cbtn" aria-label="Send a sticker" title="Sticker">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 11.5V7a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v10a4 4 0 0 0 4 4h4.5"/><path d="M21 11.5L11.5 21"/><path d="M8.2 12.6a4.6 4.6 0 0 0 5.6 2.2"/><circle cx="9" cy="9.4" r="1.3" fill="currentColor" stroke="none"/><circle cx="14.6" cy="9.4" r="1.3" fill="currentColor" stroke="none"/></svg>
+              <span class="aa-icon-mask aa-mask-chat-sticker" aria-hidden="true"></span>
             </button>
             <button type="button" id="msg-voice" class="aa-cbtn" aria-label="Record a voice note" title="Voice note">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><line x1="12" y1="18" x2="12" y2="21.5"/></svg>
             </button>
             <button type="button" id="msg-image" class="aa-cbtn" aria-label="Attach an image" title="Image">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-9 9"/></svg>
+              <span class="aa-icon-mask aa-mask-chat-image" aria-hidden="true"></span>
             </button>
           </span>
           <button id="msg-send" type="submit" class="aa-send" aria-label="Deliver message">
@@ -4145,16 +4237,28 @@ try {
 
   <style>
     /* v74 chat — reference composition on Art Arena tokens */
-    #view-messages { padding: 12px 14px 90px; }
-    .msg-wrap { display:grid; grid-template-columns:1fr; gap:10px; min-height:420px; }
+    #view-messages { padding: 12px 14px 90px; min-width:0; max-width:100%; }
+    /* v84 OVERFLOW ROOT FIX ---------------------------------------------------
+       `grid-template-columns:1fr` is minmax(auto,1fr), and `auto` refuses to
+       shrink below the track's MIN-CONTENT width. The preview line
+       (.msg-row .prev) is white-space:nowrap, so its min-content width was the
+       entire message text (1304px measured), which pushed the 1fr track — and
+       therefore every row, the card and the whole document — wider than the
+       viewport. minmax(0,1fr) removes that floor, so the track (and each row)
+       is exactly the container width and the ellipsis finally engages. */
+    .msg-wrap { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-height:420px; min-width:0; }
     #view-messages.thread-open #msg-list, #view-messages.thread-open #msg-newbox, #view-messages.thread-open .cm-top { display:none; }
-    #msg-list { display:flex; flex-direction:column; gap:7px; }
+    #msg-list { display:flex; flex-direction:column; gap:7px; min-width:0; max-width:100%; }
     .msg-row { display:flex; align-items:center; gap:9px; width:100%; min-width:0; max-width:100%; box-sizing:border-box; overflow:hidden; border:1px solid var(--line); border-radius:11px; padding:9px 10px; cursor:pointer; background:var(--card,transparent); font:inherit; color:inherit; text-align:left; }
     .msg-row img { width:32px; height:32px; flex:0 0 32px; border-radius:50%; object-fit:cover; }
     .msg-row .grow { flex:1 1 0%; min-width:0; max-width:100%; overflow:hidden; }
     .msg-row .grow > b { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
     .msg-row .prev { display:block; width:100%; min-width:0; max-width:100%; color:var(--muted); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .msg-row .dot { width:9px; height:9px; border-radius:50%; background:var(--pink); flex:0 0 auto; }
+    /* v84: nothing inside a row may exceed the row; the mini icon row and the
+       new-group picker are flex/grid children too, so they get the same guard. */
+    #msg-newbox > *, .msg-row > * { min-width:0; }
+    #msg-newbox label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #msg-newbox { border:1px solid var(--line); border-radius:12px; padding:10px; margin-bottom:10px; display:flex; flex-direction:column; gap:8px; }
     #msg-newbox label { display:flex; gap:7px; align-items:center; font-size:13px; }
     #msg-newbox input[type=text] { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:9px; padding:7px 9px; }
@@ -4222,12 +4326,34 @@ try {
     .msg-bub { position:relative; z-index:1; max-width:100%; border:2px solid var(--purple); border-radius:14px; padding:8px 13px; font-size:13.5px; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--surface); color:var(--text); box-shadow:0 2px 10px -4px rgba(0,0,0,.5); touch-action:pan-y; }
     .msg-grp.theirs .msg-bub { border-color:var(--pink); }
     .msg-bub .who { display:block; color:var(--muted); font-size:11px; margin-bottom:2px; }
+    /* v84: in a group every incoming bubble is labelled with its sender, above
+       the bubble (WhatsApp-style). In a 1:1 thread the label is omitted. */
+    .msg-grp .msg-who { display:block; max-width:100%; font-size:11px; font-weight:700;
+      color:var(--muted); padding:0 4px 1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .msg-grp.mine .msg-who { display:none; }
+    /* v84 disappearing messages: a short-lived message is marked, never hidden */
+    .msg-bub[data-disappear="view"], .msg-bub[data-disappear="24h"] { position:relative; }
+    .msg-bub .msg-gone { display:block; color:var(--muted); font-style:italic; font-size:12.5px; }
+    .msg-dtimer { display:inline-flex; align-items:center; gap:3px; font-size:10px; color:var(--muted); }
+    .cm-set-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:6px; }
+    .cm-set-row select { font:inherit; font-size:13px; color:var(--text); background:var(--surface-2);
+      border:1px solid var(--line); border-radius:9px; padding:7px 9px; max-width:100%; }
     .msg-bub img.aa-stick { max-width:120px; display:block; border-radius:8px; }
     .msg-bub img.aa-attach { max-width:220px; max-height:220px; display:block; border-radius:10px; border:1px solid var(--line); }
     .msg-bub audio { max-width:220px; display:block; }
     .msg-bub .aa-card { display:flex; gap:8px; align-items:center; border:1px solid var(--line); border-radius:10px; padding:6px 8px; margin-top:4px; background:var(--surface-2); color:var(--text); font:inherit; cursor:pointer; text-align:left; }
     .msg-bub .aa-card img { width:40px; height:40px; border-radius:8px; object-fit:cover; flex:0 0 auto; }
-    .msg-ts { font-size:10.5px; color:var(--muted); margin:0 2px; height:15px; line-height:15px; flex:0 0 auto; }
+    .msg-ts { font-size:10.5px; color:var(--muted); margin:0 2px; height:15px; line-height:15px; flex:0 0 auto; display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+    /* Per-message receipts use the supplied single/double-tick alpha masks.
+       Sent/delivered inherit the normal timestamp color; only read is blue. */
+    .msg-receipt { display:inline-block; width:11px; height:8px; flex:0 0 auto; color:inherit; }
+    .msg-receipt::before { content:""; display:block; width:100%; height:100%; background:currentColor;
+      -webkit-mask-image:var(--msg-receipt-mask); mask-image:var(--msg-receipt-mask);
+      -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; -webkit-mask-position:center; mask-position:center;
+      -webkit-mask-size:100% 100%; mask-size:100% 100%; }
+    .msg-receipt[data-status="sent"] { --msg-receipt-mask:url("/message-status/check.png"); width:11px; }
+    .msg-receipt[data-status="delivered"], .msg-receipt[data-status="read"] { --msg-receipt-mask:url("/message-status/read.png"); width:16px; }
+    .msg-receipt[data-status="read"] { color:#007AFF; }
     /* v78: message actions are TEXT links beneath the bubble, opened by tapping it */
     .msg-acts { display:none; gap:12px; padding:1px 6px 0; }
     .msg-acts.open { display:flex; }
@@ -4249,7 +4375,7 @@ try {
     /* composer IS the typing-space pill; every tool rests INSIDE it (reference) */
     #msg-form { position:relative; display:flex; align-items:center; gap:6px; margin:10px; padding:6px 8px; border:1px solid var(--line); border-radius:999px; background:var(--surface-2); z-index:3; }
     .aa-cbtn { width:38px; height:38px; aspect-ratio:1; padding:0; margin:0; border-radius:50%; border:1px solid var(--purple); background:transparent; color:var(--purple); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; flex:0 0 auto; position:relative; z-index:6; transition:transform .22s cubic-bezier(.34,1.56,.64,1), background .2s, box-shadow .2s; }
-    .aa-cbtn svg { width:19px; height:19px; flex:0 0 auto; }
+    .aa-cbtn svg, .aa-cbtn > .aa-icon-mask { width:19px; height:19px; flex:0 0 auto; }
     .aa-cbtn:hover, .aa-cbtn:focus-visible { border-color:var(--pink); color:var(--pink); outline:2px solid var(--pink); outline-offset:2px; }
     .aa-cluster { position:absolute; right:8px; bottom:9px; display:inline-flex; gap:6px; z-index:6; }
     /* typing a letter makes the three tools rise out of the typing space and stay
@@ -4297,7 +4423,7 @@ try {
     /* deliver button rests at the typing space's right edge (as the reference) */
     .aa-send { position:absolute; right:7px; top:50%; transform:translateY(-50%) scale(.3); width:40px; height:40px; padding:0; margin:0; border:none; border-radius:50%; background:transparent; color:var(--purple); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; opacity:0; pointer-events:none; transition:opacity .18s, transform .18s; }
     #msg-form.ready .aa-send { opacity:1; transform:translateY(-50%) scale(1); pointer-events:auto; }
-    @media (max-width:480px) { .aa-cbtn { width:32px; height:32px; } .aa-cbtn svg { width:16px; height:16px; } #msg-input { padding-right:104px; } #msg-form.ready #msg-input { padding-right:44px; } .aa-cluster { gap:4px; right:6px; bottom:10px; } #msg-form.ready .aa-cluster { bottom:calc(100% + 6px); } @keyframes aa-rise { 0% { bottom:10px; scale:1; } 55% { bottom:calc(100% + 13px); scale:1.07; } 78% { bottom:calc(100% + 2px); scale:.97; } 100% { bottom:calc(100% + 6px); scale:1; } } @keyframes aa-fall { 0% { bottom:calc(100% + 6px); scale:1; } 60% { bottom:5px; scale:.97; } 100% { bottom:10px; scale:1; } } #msg-form { gap:4px; margin:8px; } }
+    @media (max-width:480px) { .aa-cbtn { width:32px; height:32px; } .aa-cbtn svg, .aa-cbtn > .aa-icon-mask { width:16px; height:16px; } #msg-input { padding-right:104px; } #msg-form.ready #msg-input { padding-right:44px; } .aa-cluster { gap:4px; right:6px; bottom:10px; } #msg-form.ready .aa-cluster { bottom:calc(100% + 6px); } @keyframes aa-rise { 0% { bottom:10px; scale:1; } 55% { bottom:calc(100% + 13px); scale:1.07; } 78% { bottom:calc(100% + 2px); scale:.97; } 100% { bottom:calc(100% + 6px); scale:1; } } @keyframes aa-fall { 0% { bottom:calc(100% + 6px); scale:1; } 60% { bottom:5px; scale:.97; } 100% { bottom:10px; scale:1; } } #msg-form { gap:4px; margin:8px; } }
     /* v82: very narrow phones — reclaim space from the form's own margins
        and the hint (never the buttons) so "Send a chat" fits on one line */
     @media (max-width:380px) { #msg-form { margin:5px; } #msg-input { padding-left:9px; } #msg-input::placeholder { font-size:12.5px; } }
@@ -4377,7 +4503,7 @@ try {
         <div class="prof-sub" id="card-sub">@…</div>
         <!-- v34: bio now actually shows (saved via Edit Profile → bio field) -->
         <p id="card-bio" class="card-bio hidden"></p>
-        <button type="button" id="btn-edit-profile" class="edit-profile"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 19.5h4L19.6 8.4a2.3 2.3 0 0 0-3.2-3.2L5.3 16.3z"/><path d="m13.5 6.5 3.2 3.2"/></svg><span>Edit Profile</span></button>
+        <button type="button" id="btn-edit-profile" class="edit-profile"><span class="aa-icon-mask aa-mask-edit-profile aa-edit-profile-icon" aria-hidden="true"></span><span id="btn-edit-profile-label">Edit Profile</span></button>
               </div>
     </div>
     <input type="file" id="avatar-input" accept="image/png,image/jpeg,image/webp" class="hidden">
@@ -4392,7 +4518,7 @@ try {
     <div class="list-card">
       <button type="button" class="list-row" data-view="battlehistory"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" y1="19" x2="19" y2="13"/><line x1="16" y1="16" x2="20" y2="20"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" y1="14" x2="9" y2="18"/><line x1="7" y1="17" x2="4" y2="20"/></svg><span>Battle History</span><span class="chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span></button>
       <div class="list-sep"></div>
-    <button type="button" class="list-row" data-view="savedartworks"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4.5 17.5 4.5-4 3.5 3 3-2.5 4 3.5"/></svg><span>Saved Artworks</span><span class="chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span></button>
+    <button type="button" class="list-row" data-view="savedartworks"><span class="aa-icon-mask aa-mask-saved-artwork aa-saved-artwork-icon" aria-hidden="true"></span><span>Saved Artworks</span><span class="chev"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></span></button>
     </div>
     <div id="profile-edit-panel" class="hidden">
       <form id="form-profile">
@@ -4609,9 +4735,8 @@ try {
   </aside>
 </div>
 <!-- Bottom nav is rendered from the NAV config in the page script.
-     To add a tab later (e.g. LIVE with the livestream system): add one
-     entry to NAV + one <section id="view-live"> — nothing else changes. -->
-<nav id="bottom-nav" class="hidden"></nav>
+     LIVE is a first-class tab beside Arena, Community, and Profile. -->
+<nav id="bottom-nav" class="hidden" aria-label="Primary navigation"></nav>
 
 <!-- Realtime event toasts (Phase 5) — rendered by toast() -->
 <div id="toasts"></div>
@@ -4802,7 +4927,7 @@ try {
       </div>
     </div>
   </div>
-  <span id="ui-version-badge">v76</span>
+  <span id="ui-version-badge">v78</span>
 
 <script>
 'use strict';
@@ -4811,13 +4936,9 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // -------------------------- navigation (extend here) ----------------------
-// The bottom nav is fully config-driven. Adding a tab later (e.g. LIVE when
-// the livestream system ships) is exactly TWO small changes:
-//   1. add one entry to NAV (see the commented LIVE example below),
-//   2. add one <section id="view-live" class="view hidden"> to the HTML.
-// The view list, the signed-in ("in app") check, nav rendering, and active-
-// tab highlighting are all DERIVED from this config — nothing else in the
-// app knows about tabs, so no restructuring is ever needed.
+// The bottom nav is config-driven. Arena, LIVE, Community, and Profile are
+// the four primary tabs; renderNav() gives each a stable id and accessible
+// label, and show() keeps the selected tab in sync with the current view.
 const NAV = [
   { id: 'arena',     label: 'Arena',     view: 'arena' },
   // v50 (shipped): the LIVE destination — real YouTube livestream discovery,
@@ -4827,8 +4948,8 @@ const NAV = [
   { id: 'profile',   label: 'Profile',   view: 'account' },
 ];
 // v38/v45 (dashboard reference): the drawer carries the full menu — the
-// bottom nav stays the three main tabs. Settings is its own dedicated page;
-// Notifications/Help/About are real destinations (honest status).
+// bottom nav holds Arena, LIVE, Community, and Profile. Settings is its own
+// page; Notifications/Help/About are real destinations (honest status).
 const DRAWER_NAV = [
   { id: 'arena',         label: 'Arena',         view: 'arena' },
   { id: 'community',     label: 'Community',     view: 'community' },
@@ -4846,15 +4967,15 @@ const DRAWER_NAV = [
   { id: 'help',          label: 'Help',          view: 'help' },
   { id: 'about',         label: 'About',         view: 'about' },
 ];
-// v26: line icons for the bottom nav + drawer (inherit currentColor, so the
-// pink active state is free). Adding a tab later = one NAV entry + one icon.
+// v26: bottom-nav and drawer glyphs inherit currentColor, keeping active
+// states theme-aware for both SVGs and alpha masks. One NAV entry + one icon per tab.
 const NAV_ICONS = {
   messages: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
   safety: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
   moderation: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4l6 6-10 10H4v-6z"/><path d="M13 5l6 6"/></svg>',
-  arena: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8l9-5 9 5"/><line x1="4" y1="21" x2="20" y2="21"/><line x1="5" y1="18" x2="19" y2="18"/><line x1="7" y1="18" x2="7" y2="9"/><line x1="12" y1="18" x2="12" y2="9"/><line x1="17" y1="18" x2="17" y2="9"/></svg>',
-  community: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="3.2"/><path d="M3.2 19.5c.4-3.1 2.8-4.9 5.8-4.9s5.4 1.8 5.8 4.9"/><circle cx="16.8" cy="10.2" r="2.4"/><path d="M16.2 14.8c2.6.3 4.3 1.9 4.6 4.2"/></svg>',
-  profile: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c.5-3.6 3.7-5.6 7.5-5.6s7 2 7.5 5.6"/></svg>',
+  arena: '<span class="aa-icon-mask aa-nav-icon aa-mask-arena-nav" aria-hidden="true"></span>',
+  community: '<span class="aa-icon-mask aa-nav-icon aa-mask-community-nav" aria-hidden="true"></span>',
+  profile: '<span class="aa-icon-mask aa-nav-icon aa-mask-profile-nav" aria-hidden="true"></span>',
   settings: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.09a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.09a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>',
   notifications: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg>',
   help: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M9.3 9.2a2.9 2.9 0 0 1 5.5 1c0 1.9-2.7 2.3-2.7 3.9"/><line x1="12" y1="17.3" x2="12.01" y2="17.4"/></svg>',
@@ -4894,7 +5015,7 @@ const TAB_CHILDREN = { rooms: 'arena', room: 'arena', matchmaking: 'arena', join
 
 function renderNav() {
   $('#bottom-nav').innerHTML = NAV.map((t) =>
-    `<button type="button" class="tab" data-tab="${t.id}" data-view="${t.view}"><span class="ico">${NAV_ICONS[t.id] || ''}</span>${t.label}</button>`
+    `<button type="button" id="bottom-nav-${t.id}" class="tab tab-${t.id}" data-tab="${t.id}" data-view="${t.view}" aria-label="${t.label}" title="${t.label}"><span class="ico">${NAV_ICONS[t.id] || ''}</span><span class="tab-label">${t.label}</span></button>`
   ).join('');
   $('#drawer-nav').innerHTML = DRAWER_NAV.map((t) =>
     t.id === '__divider'
@@ -5678,8 +5799,12 @@ function show(name) {
   $('#top-logo').classList.toggle('hidden', inApp && name === 'arena');
   // v29: back button visible on every non-home in-app view.
   $('#btn-back').classList.toggle('hidden', !(inApp && BACK_TARGETS[name]));
-  document.querySelectorAll('#bottom-nav .tab').forEach((t) =>
-    t.classList.toggle('active', inApp && t.dataset.tab === tabFor(name)));
+  document.querySelectorAll('#bottom-nav .tab').forEach((t) => {
+    const activeTab = inApp && t.dataset.tab === tabFor(name);
+    t.classList.toggle('active', activeTab);
+    if (activeTab) t.setAttribute('aria-current', 'page');
+    else t.removeAttribute('aria-current');
+  });
   document.querySelectorAll('#drawer-nav [data-navtab]').forEach((t) =>
     t.classList.toggle('active', inApp && t.dataset.navtab === drawerTabFor(name)));
   stopPolling();
@@ -5951,7 +6076,7 @@ const IC = {
   droplet: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3s6 6.3 6 10.5a6 6 0 0 1-12 0C6 9.3 12 3 12 3z"/></svg>',
   trash: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="m6.5 7 .8 12a2 2 0 0 0 2 1.9h5.4a2 2 0 0 0 2-1.9l.8-12"/><path d="M10 11v6M14 11v6"/></svg>',
   door: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18"/><path d="M14 20V4a1 1 0 0 0-1.2-1L7 5.5A1 1 0 0 0 6.2 6.4V20"/><path d="M6.5 4.8 12.8 3"/><circle cx="10.7" cy="12.5" r=".9" fill="currentColor" stroke="none"/></svg>',
-  pen: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 19.5h4L19.6 8.4a2.3 2.3 0 0 0-3.2-3.2L5.3 16.3z"/><path d="m13.5 6.5 3.2 3.2"/></svg>',
+  pen: '<span class="aa-icon-mask aa-mask-edit-profile aa-edit-profile-icon" aria-hidden="true"></span>',
 };
 // v38: two deliberately SMALL inline icons (they sit inside 11px chips,
 // where the 14px .ic size would dominate the text).
@@ -6232,7 +6357,7 @@ function roomCardHTML(r) {
     ? '<button type="button" class="mini" data-open-room="' + r.code + '">Open →</button>' +
       (canDelete ? '<button type="button" class="mini danger" data-delete-room="' + r.code + '">Delete</button>' : '')
     : [
-        canJoin ? '<button type="button" class="mini" data-join="' + r.code + '">Join</button>' : '',
+        canJoin ? '<button type="button" class="mini room-join-action" data-join="' + r.code + '"><span class="aa-icon-mask aa-mask-join-room aa-room-action-icon" aria-hidden="true"></span><span>Join</span></button>' : '',
         // v65: a FULL lobby room accepts a seat request — the host decides.
         (r.status === 'lobby' && r.player_count >= r.max_players) ? '<button type="button" class="mini" data-request-seat="' + r.code + '">' + IC.userplus + ' Request seat</button>' : '',
         canSpectate ? '<button type="button" class="mini" data-spectate="' + r.code + '">Spectate</button>' : '',
@@ -7234,11 +7359,20 @@ async function roomAction(code, path, openAfter) {
   }
 }
 
-// Create room
+// Create room — keep the user-supplied Create Room mask on every closed-state
+// entry point; the open state becomes a plain Cancel control.
+function paintCreateToggleButton(open) {
+  const btn = $('#btn-toggle-create');
+  if (!btn) return;
+  btn.innerHTML = open
+    ? '<span aria-hidden="true">×</span><span>Cancel</span>'
+    : '<span class="aa-icon-mask aa-mask-create-room aa-room-action-icon" aria-hidden="true"></span><span>Create room</span>';
+  btn.setAttribute('aria-expanded', String(!!open));
+}
 $('#btn-toggle-create').addEventListener('click', () => {
   const p = $('#create-panel');
   p.classList.toggle('hidden');
-  $('#btn-toggle-create').textContent = p.classList.contains('hidden') ? '+ Create room' : '✕ Cancel';
+  paintCreateToggleButton(!p.classList.contains('hidden'));
 });
 $('#form-create-room').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -7272,7 +7406,7 @@ $('#form-create-room').addEventListener('submit', async (e) => {
     });
     msg('msg-rooms', (d.name ? 'Room "' + d.name + '" ' : 'Room #' + d.code + ' ') + 'created — share the code with an artist!', true);
     $('#create-panel').classList.add('hidden');
-    $('#btn-toggle-create').textContent = '+ Create room';
+    paintCreateToggleButton(false);
     e.target.reset();
     resetCreateConfig();
     await refreshRoomsList();
@@ -7531,8 +7665,11 @@ function rtHandle(msg) {
   if (msg.type === 'friends.changed') { onFriendRelationChanged(); if (currentView === 'friends') friendsPageLoad(); return; }
   if (msg.type === 'challenge.status') { onChallengeStatus(msg); return; }
   if (msg.type === 'chat.message') { window.dispatchEvent(new CustomEvent('aa-chat', { detail: msg })); return; } // v73 phase 6
+  if (msg.type === 'chat.receipt') { window.dispatchEvent(new CustomEvent('aa-chat-receipt', { detail: msg })); return; } // v82 per-message receipt
   if (msg.type === 'chat.edit') { window.dispatchEvent(new CustomEvent('aa-chat-edit', { detail: msg })); return; } // v77
   if (msg.type === 'chat.delete') { window.dispatchEvent(new CustomEvent('aa-chat-delete', { detail: msg })); return; } // v77
+  if (msg.type === 'chat.disappear') { window.dispatchEvent(new CustomEvent('aa-chat-disappear', { detail: msg })); return; } // v84 disappearing messages
+  if (msg.type === 'chat.members') { window.dispatchEvent(new CustomEvent('aa-chat-members', { detail: msg })); return; } // v84 group membership
   if (msg.type === 'team.changed') { return; } // v67: the Create Room team builder was removed — nothing to refresh
   // v51: kicked from a room (server-side removal) — leave instantly with a
   // gentle explanation, never a dead room view.
@@ -7661,7 +7798,7 @@ function rtConnect() {
     try { parsed = JSON.parse(m.data); } catch (_) { return; }
     // v51: direct user messages (notifications, room.kicked) are routed too —
     // the dispatcher used to whitelist only the room/list feeds.
-    if (parsed && (parsed.type === 'error' || parsed.type === 'room.event' || parsed.type === 'rooms.list' || parsed.type === 'matchmaking' || parsed.type === 'notification' || parsed.type === 'room.kicked' || parsed.type === 'team.changed' || parsed.type === 'friends.changed' || parsed.type === 'challenge.status' || parsed.type === 'chat.message' || parsed.type === 'chat.edit' || parsed.type === 'chat.delete')) rtHandle(parsed); // v63: team draft + friend relation changes are routed to the dispatcher too
+    if (parsed && (parsed.type === 'error' || parsed.type === 'room.event' || parsed.type === 'rooms.list' || parsed.type === 'matchmaking' || parsed.type === 'notification' || parsed.type === 'room.kicked' || parsed.type === 'team.changed' || parsed.type === 'friends.changed' || parsed.type === 'challenge.status' || parsed.type === 'chat.message' || parsed.type === 'chat.receipt' || parsed.type === 'chat.edit' || parsed.type === 'chat.delete' || parsed.type === 'chat.disappear' || parsed.type === 'chat.members')) rtHandle(parsed); // v63: team draft + friend relation changes are routed to the dispatcher too
   };
   ws.onclose = () => {
     if (rt.ws === ws) rt.ws = null;
@@ -7988,7 +8125,7 @@ document.addEventListener('click', (e) => {
 function openCreatePanel() {
   const p = $('#create-panel');
   p.classList.remove('hidden');
-  $('#btn-toggle-create').textContent = '✕ Cancel';
+  paintCreateToggleButton(true);
   p.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
@@ -8072,7 +8209,7 @@ function joinCardHTML(r) {
     (r.visibility === 'private' ? '<span>' + IC.lock + ' private</span>' : '') + '</div>' +
     '<div class="room-actions">' +
     (canJoin
-      ? '<button type="button" class="mini" data-join="' + esc(r.code) + '">Join</button>'
+      ? '<button type="button" class="mini room-join-action" data-join="' + esc(r.code) + '"><span class="aa-icon-mask aa-mask-join-room aa-room-action-icon" aria-hidden="true"></span><span>Join</span></button>'
       : (r.status === 'lobby' && r.player_count >= r.max_players
           ? '<button type="button" class="mini" data-request-seat="' + esc(r.code) + '">' + IC.userplus + ' Request seat</button>' : '') + // v65
         (r.spectator_allowed ? '<button type="button" class="mini" data-join-spec="' + esc(r.code) + '">' + IC.eye + ' Spectate</button>' : '')) +
@@ -9126,14 +9263,14 @@ $('#form-reset').addEventListener('submit', async (e) => {
 $('#btn-edit-profile').addEventListener('click', () => {
   const p = $('#profile-edit-panel');
   const open = p.classList.toggle('hidden') === false;
-  // v30: only the label swaps — the pencil SVG stays in the button.
-  $('#btn-edit-profile span').textContent = open ? '\u2715 Close' : 'Edit Profile';
+  // v30: only the label swaps — the pencil replacement stays in the button.
+  $('#btn-edit-profile-label').textContent = open ? '\u2715 Close' : 'Edit Profile';
 });
 function closeProfileEdit() {
   // v38/v48: the edit panel closes by itself after a successful save —
   // the updated profile is what the user sees next (original behavior).
   $('#profile-edit-panel').classList.add('hidden');
-  $('#btn-edit-profile span').textContent = 'Edit Profile';
+  $('#btn-edit-profile-label').textContent = 'Edit Profile';
   setProfileEditing(false); // lock form, button becomes "Edit profile"
 }
 $('#form-profile').addEventListener('submit', async (e) => {
@@ -9433,7 +9570,7 @@ async function loadNotifications() {
       '<div class="notif-body"><div>' + esc(txt) + '</div><div class="notif-when">' + notifWhen(n.created_at) + '</div>' +
       (isPM ? '<div class="notif-actions"><button type="button" class="notif-cta" data-pm-customize="1">Customize UI</button></div>' : '') +
       (isReq ? '<div class="notif-actions"><button type="button" data-fr-accept="' + esc(n.payload.request_id) + '">Accept</button><button type="button" class="secondary" data-fr-decline="' + esc(n.payload.request_id) + '">Decline</button></div>' : '') +
-      (isRI ? '<div class="notif-actions"><button type="button" data-ri-join="' + esc(n.payload.room_code) + '" data-nid="' + esc(n.id) + '">' + (isChallenge ? 'Accept Challenge' : 'Join room') + '</button><button type="button" class="secondary" data-ri-decline="' + esc(n.id) + '">Decline</button></div>' : '') +
+      (isRI ? '<div class="notif-actions"><button type="button" class="room-join-action" data-ri-join="' + esc(n.payload.room_code) + '" data-nid="' + esc(n.id) + '"><span class="aa-icon-mask aa-mask-join-room aa-room-action-icon" aria-hidden="true"></span><span>' + (isChallenge ? 'Accept Challenge' : 'Join room') + '</span></button><button type="button" class="secondary" data-ri-decline="' + esc(n.id) + '">Decline</button></div>' : '') +
       (expiredChallenge ? '<div class="notif-actions"><span class="fr-final declined" aria-label="Challenge expired">Expired</span></div>' : '') +
       (riDone ? '<div class="notif-actions">' + (n.payload.handled === 'accepted' ? '<button type="button" class="fr-final accepted" disabled>✓ Joined</button>' : n.payload.handled === 'cancelled' ? '<button type="button" class="fr-final declined" disabled>Challenge cancelled</button>' : n.payload.handled === 'expired' ? '<button type="button" class="fr-final declined" disabled>Challenge expired</button>' : '<button type="button" class="fr-final declined" disabled>Declined</button>') + '</div>' : '') +
       (isTI ? '<div class="notif-actions"><button type="button" data-ti-accept="' + esc(n.payload.draft_id) + '">Join team</button><button type="button" class="secondary" data-ti-decline="' + esc(n.payload.draft_id) + '">Decline</button></div>' : '') +
@@ -10104,10 +10241,19 @@ function aaFriendRowHTML(f, opts) {
   if (inviteMode === 'context' && roomInviteContext && roomInviteContext.code) {
     invite = '<button type="button" data-fr-room-invite="' + esc(f.id) + '" data-name="' + esc(f.username) + '">' + IC.userplus + ' Invite</button>';
   } else if (inviteMode !== 'none') {
-    invite = '<button type="button" data-fr-invite="' + esc(f.id) + '" data-name="' + esc(f.username) + '">Invite to room</button>';
+    invite = '<button type="button" data-fr-invite="' + esc(f.id) + '" data-name="' + esc(f.username) + '"><span class="fr-lab-long">Invite to room</span><span class="fr-lab-short">Invite</span></button>';
   }
-  return '<div class="fr-row' + (f.online ? ' online' : '') + '" data-uid="' + esc(f.id) + '">' + frAvatar(f) +
-    '<div class="fr-info"><div class="fr-name">' + esc(f.display_name || f.username) + ' <span class="muted" style="font-weight:500">@' + esc(f.username) + '</span></div><div class="fr-sub">' + sub + '</div></div>' +
+  // v84: MY private name for this friend renders first; their real name and
+  // @username stay beside it so the mapping is never ambiguous. Every control
+  // still targets f.id — the real account.
+  const aName = f.alias || '';
+  const shown = aName || f.display_name || f.username;
+  return '<div class="fr-row' + (f.online ? ' online' : '') + '" data-uid="' + esc(f.id) + '" data-alias="' + esc(aName) + '">' + frAvatar(f) +
+    '<div class="fr-info"><div class="fr-name"><span class="fr-nameline"><span class="fr-shown" data-alias-name="' + esc(f.id) + '" title="Double-click to rename for yourself">' + esc(shown) + '</span>' +
+      '<button type="button" class="mini fr-rename" data-fr-rename="' + esc(f.id) + '" data-name="' + esc(shown) + '" aria-label="Set a private name for ' + esc(f.username) + '" title="Set a private name">✎</button></span>' +
+      (aName ? ' <span class="muted fr-realname" style="font-weight:500">(' + esc(f.display_name || f.username) + ')</span>' : '') +
+      ' <span class="muted" style="font-weight:500">@' + esc(f.username) + '</span>' +
+      '</div><div class="fr-sub">' + sub + '</div></div>' +
     '<div class="fr-actions">' + invite +
     '<button type="button" class="mini util-btn" data-fr-profile="' + esc(f.id) + '">Profile</button>' +
     '<button type="button" class="mini fr-chat" data-fr-chat="' + esc(f.id) + '" data-name="' + esc(f.username) + '" title="Chat with @' + esc(f.username) + '">Chat</button>' +
@@ -10184,6 +10330,83 @@ $('#view-friends').addEventListener('click', async (e) => {
     openProfile(row.dataset.uid);
     return;
   }
+});
+
+// ---------------------------------------------------------------------------
+// v84 — PRIVATE FRIEND DISPLAY NAMES
+// Double-click a friend's name (desktop) or tap the ✎ button (mobile) to set a
+// name only I can see. Save = PUT /api/friends/:id/alias, Clear = DELETE,
+// Cancel = nothing happens. The mapping lives on the server per (me, friend),
+// so it survives refresh, sign-out and every device I sign in on, and it never
+// touches the friend's own account or what anyone else sees.
+// ---------------------------------------------------------------------------
+let aaRenaming = null;
+function aaFriendRenameCancel() {
+  if (!aaRenaming) return;
+  const { el, input, wrap } = aaRenaming;
+  aaRenaming = null;
+  wrap.remove();
+  el.classList.remove('hidden');
+}
+async function aaFriendRename(uid, nameEl) {
+  if (aaRenaming) aaFriendRenameCancel();
+  const wrap = document.createElement('span');
+  wrap.className = 'fr-rename-box';
+  wrap.style.cssText = 'display:inline-flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:4px';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.maxLength = 40;
+  input.value = nameEl.textContent.trim();
+  input.setAttribute('aria-label', 'Private name for this friend');
+  input.placeholder = 'Private name';
+  input.style.cssText = 'font:inherit; font-size:13px; color:var(--text); background:var(--surface-2); border:1px solid var(--purple); border-radius:8px; padding:5px 8px; max-width:180px';
+  const save = document.createElement('button');
+  save.type = 'button'; save.className = 'mini'; save.textContent = 'Save';
+  const clear = document.createElement('button');
+  clear.type = 'button'; clear.className = 'mini util-btn'; clear.textContent = 'Clear';
+  const cancel = document.createElement('button');
+  cancel.type = 'button'; cancel.className = 'mini util-btn'; cancel.textContent = 'Cancel';
+  wrap.append(input, save, clear, cancel);
+  nameEl.classList.add('hidden');
+  nameEl.parentElement.appendChild(wrap);
+  aaRenaming = { el: nameEl, input, wrap };
+  input.focus(); input.select();
+  const commit = async (alias) => {
+    save.disabled = clear.disabled = true;
+    try {
+      const r = alias
+        ? await api('/api/friends/' + uid + '/alias', { alias }, 'PUT')
+        : await api('/api/friends/' + uid + '/alias', undefined, 'DELETE');
+      aaFriendRenameCancel();
+      toast(r.alias ? 'Saved — only you see “' + r.alias + '”.' : 'Name cleared — back to theirs.');
+      if (document.querySelector('#fr-list') && typeof friendsPageLoad === 'function' && currentView === 'friends') friendsPageLoad();
+      if (window.aaCmReloadFriends) window.aaCmReloadFriends();
+      if (window.aaMsgAliasesRefresh) window.aaMsgAliasesRefresh();
+    } catch (err) {
+      save.disabled = clear.disabled = false;
+      toast((err && err.message) || 'Could not save that name.');
+    }
+  };
+  save.addEventListener('click', () => commit(input.value.trim()));
+  clear.addEventListener('click', () => commit(''));
+  cancel.addEventListener('click', aaFriendRenameCancel);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); commit(input.value.trim()); }
+    if (e.key === 'Escape') { e.preventDefault(); aaFriendRenameCancel(); }
+  });
+}
+document.addEventListener('click', (e) => {
+  const ren = e.target.closest('[data-fr-rename]');
+  if (!ren) return;
+  e.stopPropagation();
+  const nameEl = ren.closest('.fr-info') && ren.closest('.fr-info').querySelector('[data-alias-name]');
+  if (nameEl) aaFriendRename(ren.dataset.frRename, nameEl);
+});
+document.addEventListener('dblclick', (e) => {
+  const nameEl = e.target.closest('[data-alias-name]');
+  if (!nameEl) return;
+  e.preventDefault(); e.stopPropagation();
+  aaFriendRename(nameEl.dataset.aliasName, nameEl);
 });
 
 // invite modal — choose one of my rooms (host, lobby, free seat)
@@ -11600,14 +11823,37 @@ window.__aaTwitchHandoff = null;
 (function () {
   const q = (s) => document.querySelector(s);
   const M = { thread: null, hasMore: false, nextBefore: null, loadingMore: false, historySeq: 0, wall: null, cat: null, prevWall: null, rec: null, recChunks: null, pendingShare: null, premium: false,
-    prefs: { notifications: true, sound: true }, prefsLoaded: false, outbox: new Map(), voiceDraft: null };
+    prefs: { notifications: true, sound: true }, prefsLoaded: false, outbox: new Map(), voiceDraft: null,
+    receiptStatus: new Map(), deliveredAcked: new Set(), readAcked: new Set(), deliveredFlight: new Set(), readFlight: new Set(),
+    readObserver: null, readObserverThread: null, observedReceiptBubbles: new WeakSet(), readTimers: new Map(), receiptRetryTimer: null, receiptRefreshTimer: null,
+    // v84: group context + my private friend names, so bubbles can be labelled
+    isGroup: false, memberMap: new Map(), aliases: new Map() };
   // v81 phase 8: one prefs truth shared with Community settings. The chime
   // is a shipped asset (/message-chime.wav); browsers only let it play after
   // the user has interacted, which the preview button guarantees.
   async function loadMsgPrefs() {
     try { M.prefs = await api('/api/messages/prefs'); M.prefsLoaded = true; } catch (_) {}
   }
-  window.aaMsgPrefsSet = (p) => { M.prefs = { notifications: !!p.notifications, sound: !!p.sound }; M.prefsLoaded = true; };
+  window.aaMsgPrefsSet = (p) => { M.prefs = { notifications: !!p.notifications, sound: !!p.sound,
+    disappear: p && p.disappear ? p.disappear : (M.prefs && M.prefs.disappear) || 'never' }; M.prefsLoaded = true; };
+  // v84: the name I should SEE for a sender — my private friend alias first,
+  // then their display name, then their @username. Actions always use the real
+  // user id from the message, never this label.
+  function aaNameOf(senderId, fallback) {
+    const id = String(senderId || '');
+    const alias = M.aliases.get(id);
+    if (alias) return alias;
+    const m = M.memberMap.get(id);
+    if (m) return m.shown_name || m.display_name || m.username || fallback || 'Artist';
+    return (fallback && (fallback.display_name || fallback.username)) || fallback || 'Artist';
+  }
+  async function aaLoadAliases() {
+    try {
+      const d = await api('/api/friends/aliases');
+      M.aliases = new Map(Object.entries((d && d.aliases) || {}));
+    } catch (_) { /* names fall back to the account name */ }
+  }
+  window.aaMsgAliasesRefresh = () => { aaLoadAliases().then(() => { if (currentView === 'messages') msgLoadList(); }); };
   window.aaPlayMsgChime = () => { try { const a = new Audio('/message-chime.wav'); a.volume = 0.6; const r = a.play(); if (r) r.catch(() => {}); } catch (_) {} };
   function playMsgChime() { if (!M.prefsLoaded) loadMsgPrefs(); if (M.prefs.sound) window.aaPlayMsgChime(); }
   // v81 phase 10: native emoji only — including multi-codepoint sequences
@@ -11620,13 +11866,20 @@ window.__aaTwitchHandoff = null;
 
   async function msgLoadList() {
     if (!M.prefsLoaded) loadMsgPrefs();
+    if (!M.aliases.size) await aaLoadAliases();
     let d; try { d = await api('/api/messages/threads'); } catch (e) { toast(e.message); return; }
     q('#msg-list').innerHTML = d.threads.map((t) => {
       const other = t.members.find((m) => m.id !== me.id) || t.members[0] || {};
+      // v84: a DM is titled with MY private name for that friend when I set one.
+      const title = t.is_group ? (t.title || 'Group') : (M.aliases.get(String(other.id)) || t.title || 'Group');
+      let prev;
+      if (!t.last) prev = 'No messages yet';
+      else if (t.last.purged) prev = 'Message deleted';
+      else prev = (t.last.sender_id === me.id ? 'You: ' : '') + String(t.last.body || '');
       return `<button class="msg-row" data-thread="${t.id}">
         ${!t.is_group && other.avatar_url ? `<img src="${esc(other.avatar_url)}" alt="">` : ''}
-        <span class="grow"><b>${esc(t.title || 'Group')}</b>
-        <span class="prev">${t.last ? esc((t.last.sender_id === me.id ? 'You: ' : '') + t.last.body) : 'No messages yet'}</span></span>
+        <span class="grow"><b>${esc(title)}</b>
+        <span class="prev">${esc(prev)}</span></span>
         ${t.unread > 0 ? `<span class="dot" title="${t.unread} unread" aria-label="${t.unread} unread"></span>` : ''}</button>`;
     }).join('') || '<div class="muted" style="font-size:13px">No conversations yet — messages start between friends.</div>';
   }
@@ -11644,13 +11897,39 @@ window.__aaTwitchHandoff = null;
     if (m.payload_type === 'stream_share') return `<span class="aa-card" style="cursor:default">📺 Stream · ${esc(p.provider || '')} (${esc(p.status || '')})</span>`;
     return '';
   }
+  // v84: which name belongs on an incoming bubble. In a GROUP every incoming
+  // bubble carries its sender's name; in a 1:1 thread the name is redundant and
+  // is omitted. The label is rendered ABOVE the bubble (inside .msg-grp) so the
+  // bubble itself stays a clean text surface.
+  function senderLabelHTML(m) {
+    if (String(m.sender_id) === String(me.id)) return '';
+    const name = aaNameOf(m.sender_id, m.sender || { username: m.username, display_name: m.display_name });
+    if (!M.isGroup) return `<span class="msg-who" aria-hidden="true" style="display:none">${esc(name)}</span>`;
+    return `<span class="msg-who">${esc(name)}</span>`;
+  }
+  function disappearAttr(m) {
+    if (!m.disappear_mode || m.disappear_mode === 'never') return '';
+    return ` data-disappear="${esc(m.disappear_mode)}"`;
+  }
+  function disappearHint(m) {
+    // The SERVER owns expiry; the hint only says which mode carried it.
+    if (/^24h$/i.test(m.disappear_mode || '')) return '<span class="msg-dtimer" title="Disappears 24 hours after it was sent">⏱ 24h</span>';
+    if (/^view$/i.test(m.disappear_mode || '')) return '<span class="msg-dtimer" title="Disappears after it is viewed">👁 after viewing</span>';
+    return '';
+  }
   function bubbleHTML(m) {
     const mine = m.sender_id === me.id;
     const card = m.payload_type ? shareCard(m) : '';
-    if (m.pending) return `<div class="msg-bub pending" data-mid="${m.id}">${esc(m.body || '')}</div>`;
+    const who = senderLabelHTML(m);
+    if (m.pending) return wholeBubble(m, who, '', '');
     const rq = m.reply_to || (m.reply_to_id ? { username: m.reply_username, body: m.reply_body } : null);
-    const quote = rq ? `<span class="msg-quote">↳ @${esc(rq.username || '')}: ${esc(String(rq.body || '').slice(0, 80))}</span>` : '';
-    return `<div class="msg-bub${m.saved ? ' saved' : ''}" data-mid="${m.id}" data-body="${esc(m.body || '')}">${mine ? '' : `<span class="who">@${esc(m.username || (m.sender && m.sender.username) || '')}</span>`}${quote}${m.body && m.body !== '·' && !(m.payload_type === 'sticker_share') && !(m.payload_type === 'audio_share') ? esc(m.body) : ''}${m.edited_at ? '<span class="msg-edited">· edited</span>' : ''}${card}</div>`;
+    const quote = rq ? `<span class="msg-quote">↳ ${esc(aaNameOf(null, { username: rq.username }))}: ${esc(String(rq.body || '').slice(0, 80))}</span>` : '';
+    if (m.purged) return `<div class="msg-bub gone"${disappearAttr(m)} data-mid="${m.id}" data-body="">${who}<span class="msg-gone">This message disappeared.</span></div>`;
+    const text = m.body && m.body !== '·' && !(m.payload_type === 'sticker_share') && !(m.payload_type === 'audio_share') ? esc(m.body) : '';
+    return `<div class="msg-bub${m.saved ? ' saved' : ''}${m.pending ? ' pending' : ''}"${disappearAttr(m)} data-mid="${m.id}" data-sender-name="${esc(aaNameOf(m.sender_id, m.sender || { username: m.username }))}" data-body="${esc(m.body || '')}">${who}${quote}${text}${m.edited_at ? '<span class="msg-edited">· edited</span>' : ''}${disappearHint(m)}${card}</div>`;
+  }
+  function wholeBubble(m, who, quote, text) {
+    return `<div class="msg-bub pending${m.saved ? ' saved' : ''}"${disappearAttr(m)} data-mid="${m.id}" data-body="${esc(m.body || '')}">${who}${quote}${text}</div>`;
   }
   // v78: tap-to-open TEXT actions beneath the bubble (reply/save for all,
   // edit/delete for your own); swipe on a bubble replies.
@@ -11661,7 +11940,136 @@ window.__aaTwitchHandoff = null;
   const flowItemHTML = (m) => m.pending
     ? bubbleHTML(m) + `<span class="msg-ts msg-sendstat" data-sendstat="${m.id}">Sending…</span>`
     : bubbleHTML(m) + actsHTML(m) + tsHTML(m);
-  const tsHTML = (m) => `<span class="msg-ts">${new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>`;
+  const receiptRank = { sent: 0, delivered: 1, read: 2 };
+  function receiptStatusFor(m) {
+    if (!m || m.pending || String(m.sender_id) !== String(me.id) || m.id == null) return null;
+    const id = String(m.id), saved = receiptRank[m.delivery_status] == null ? 'sent' : m.delivery_status;
+    const live = M.receiptStatus.get(id) || 'sent';
+    return receiptRank[live] > receiptRank[saved] ? live : saved;
+  }
+  function receiptIconHTML(status) {
+    if (!status || receiptRank[status] == null) return '';
+    const label = status === 'read' ? 'Read' : status === 'delivered' ? 'Delivered' : 'Sent';
+    return `<span class="msg-receipt" data-status="${status}" role="img" aria-label="${label}" title="${label}"></span>`;
+  }
+  const tsHTML = (m) => {
+    const time = new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const status = receiptStatusFor(m);
+    return `<span class="msg-ts"${status ? ` data-message-status="${esc(String(m.id))}"` : ''}>${time}${receiptIconHTML(status)}</span>`;
+  };
+  const receiptIdPattern = /^[0-9a-f-]{36}$/i;
+  function receiptForeground(threadId) {
+    const panel = q('#msg-ap-panel');
+    return !!threadId && M.thread === threadId && currentView === 'messages' &&
+      !document.hidden && q('#msg-thread') && !q('#msg-thread').classList.contains('hidden') &&
+      (!panel || panel.classList.contains('hidden'));
+  }
+  function queueReceiptAck(kind, threadId, rawIds) {
+    if (!receiptForeground(threadId) || !Array.isArray(rawIds)) return;
+    const isRead = kind === 'read';
+    const acked = isRead ? M.readAcked : M.deliveredAcked;
+    const flight = isRead ? M.readFlight : M.deliveredFlight;
+    const ids = [...new Set(rawIds.map(String))].filter((id) => receiptIdPattern.test(id) &&
+      !acked.has(threadId + ':' + id) && !flight.has(threadId + ':' + id)).slice(0, 100);
+    if (!ids.length) return;
+    const keys = ids.map((id) => threadId + ':' + id);
+    keys.forEach((key) => flight.add(key));
+    const endpoint = isRead ? '/read' : '/receipts/delivered';
+    api('/api/messages/threads/' + threadId + endpoint, { message_ids: ids }, 'POST').then(() => {
+      keys.forEach((key) => acked.add(key));
+      if (isRead) {
+        keys.forEach((key) => M.deliveredAcked.add(key));
+        if (currentView === 'messages' && !M.receiptRefreshTimer) M.receiptRefreshTimer = setTimeout(() => {
+          M.receiptRefreshTimer = null;
+          if (currentView === 'messages') msgLoadList();
+        }, 150);
+      }
+      M.receiptRetryAttempt = 0;
+    }).catch(() => {
+      // Do not lose a receipt on a transient disconnect. The server is
+      // idempotent; a foreground/online rescan safely retries the same IDs.
+      M.receiptRetryAttempt = (M.receiptRetryAttempt || 0) + 1;
+      if (navigator.onLine && M.receiptRetryAttempt <= 3 && !M.receiptRetryTimer) {
+        M.receiptRetryTimer = setTimeout(() => {
+          M.receiptRetryTimer = null;
+          if (receiptForeground(threadId)) scanReceiptBubbles(threadId);
+        }, 1500 * M.receiptRetryAttempt);
+      }
+    }).finally(() => keys.forEach((key) => flight.delete(key)));
+  }
+  function clearReceiptReadTimers() {
+    for (const timer of M.readTimers.values()) clearTimeout(timer);
+    M.readTimers.clear();
+  }
+  function receiptBubbleVisible(bubble) {
+    const box = q('#msg-scroll');
+    if (!box || !bubble || !bubble.isConnected) return false;
+    const b = bubble.getBoundingClientRect(), r = box.getBoundingClientRect();
+    const visible = Math.max(0, Math.min(b.bottom, r.bottom) - Math.max(b.top, r.top));
+    const required = Math.min(b.height * 0.55, r.height * 0.55);
+    return b.height > 0 && visible >= required;
+  }
+  function scheduleVisibleRead(bubble, threadId) {
+    if (!receiptForeground(threadId) || !bubble || !receiptBubbleVisible(bubble)) return;
+    const id = String(bubble.dataset.mid || ''), key = threadId + ':' + id;
+    if (!receiptIdPattern.test(id) || M.readAcked.has(key) || M.readFlight.has(key) || M.readTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      M.readTimers.delete(key);
+      if (receiptForeground(threadId) && receiptBubbleVisible(bubble)) queueReceiptAck('read', threadId, [id]);
+    }, 550);
+    M.readTimers.set(key, timer);
+  }
+  function cancelVisibleRead(bubble, threadId) {
+    const key = threadId + ':' + String((bubble && bubble.dataset.mid) || '');
+    const timer = M.readTimers.get(key);
+    if (timer) { clearTimeout(timer); M.readTimers.delete(key); }
+  }
+  function scanReceiptBubbles(threadId) {
+    if (!receiptForeground(threadId)) return;
+    const flow = q('#msg-flow');
+    if (!flow) return;
+    const bubbles = Array.from(flow.querySelectorAll('.msg-grp.theirs .msg-bub[data-mid]'));
+    queueReceiptAck('delivered', threadId, bubbles.map((b) => b.dataset.mid));
+    if (M.readObserverThread !== threadId) {
+      if (M.readObserver) M.readObserver.disconnect();
+      clearReceiptReadTimers();
+      M.readObserverThread = threadId;
+      M.observedReceiptBubbles = new WeakSet();
+      M.readObserver = ('IntersectionObserver' in window) ? new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const bubble = entry.target;
+          if (entry.isIntersecting && receiptBubbleVisible(bubble) && receiptForeground(threadId))
+            scheduleVisibleRead(bubble, threadId);
+          else cancelVisibleRead(bubble, threadId);
+        }
+      }, { root: q('#msg-scroll'), threshold: [0, 0.05, 0.55, 1] }) : null;
+    }
+    for (const bubble of bubbles) {
+      if (M.readObserver && !M.observedReceiptBubbles.has(bubble)) {
+        M.observedReceiptBubbles.add(bubble);
+        M.readObserver.observe(bubble);
+      }
+      // Explicit geometry scan also handles browsers without IntersectionObserver
+      // and foreground restoration where the viewport did not otherwise change.
+      if (receiptBubbleVisible(bubble)) scheduleVisibleRead(bubble, threadId);
+      else cancelVisibleRead(bubble, threadId);
+    }
+  }
+  function updateReceiptStatus(threadId, messageId, status) {
+    if (receiptRank[status] == null || messageId == null) return;
+    const id = String(messageId), old = M.receiptStatus.get(id) || 'sent';
+    if (receiptRank[status] > receiptRank[old]) M.receiptStatus.set(id, status);
+    const current = M.receiptStatus.get(id) || old;
+    if (M.thread !== threadId) return;
+    const ts = Array.from(document.querySelectorAll('[data-message-status]')).find((node) => node.dataset.messageStatus === id);
+    if (!ts) return; // A later page fetch/append uses the monotonic cache above.
+    const text = ts.firstChild && ts.firstChild.nodeType === 3 ? ts.firstChild.nodeValue : '';
+    const label = current === 'read' ? 'Read' : current === 'delivered' ? 'Delivered' : 'Sent';
+    ts.innerHTML = esc(text) + receiptIconHTML(current);
+    ts.dataset.messageStatus = id;
+    const icon = ts.querySelector('.msg-receipt');
+    if (icon) { icon.setAttribute('aria-label', label); icon.title = label; }
+  }
   const dayKey = window.AAMessageDateUtils.dayKey;
   const dayLabel = window.AAMessageDateUtils.dayLabel;
 
@@ -11806,7 +12214,13 @@ window.__aaTwitchHandoff = null;
     M.pendingShare = null; aaClearVoiceDraft();
     let meta; try { meta = await api('/api/messages/threads/' + id); } catch (e) { if (M.historySeq === threadSeq) toast(e.message); return; }
     if (M.thread !== id || M.historySeq !== threadSeq) return;
+    // v84: group context + member names (alias-aware) for bubble labels.
+    M.isGroup = !!meta.is_group;
+    M.memberMap = new Map((meta.members || []).map((x) => [String(x.id), x]));
+    if (meta.prefs && meta.prefs.disappear) M.prefs.disappear = meta.prefs.disappear;
     q('#msg-thread-title').textContent = meta.is_group ? (meta.name || 'Group') : meta.title;
+    const gaBtn = q('#msg-addmembers');
+    if (gaBtn) gaBtn.classList.toggle('hidden', !meta.is_group);
     const other = meta.members.find((m) => m.id !== me.id);
     const avEl = q('#msg-thread-av');
     if (!meta.is_group && other && other.avatar_url) { avEl.style.backgroundImage = `url("${esc(other.avatar_url)}")`; avEl.textContent = ''; }
@@ -11830,9 +12244,11 @@ window.__aaTwitchHandoff = null;
     box.innerHTML = flowHTML(d.messages) || '<div class="muted" style="font-size:12.5px; text-align:center">Say hello.</div>';
     q('#msg-scroll').scrollTop = q('#msg-scroll').scrollHeight;
     q('#msg-ap-panel').classList.add('hidden');
+    scanReceiptBubbles(id);
   }
   q('#msg-scroll') && q('#msg-scroll').addEventListener('scroll', async () => {
     const box = q('#msg-scroll');
+    if (M.thread) scanReceiptBubbles(M.thread);
     if (box.scrollTop !== 0 || !M.hasMore || !M.thread || M.loadingMore) return;
     const threadId = M.thread, threadSeq = M.historySeq, cursor = M.nextBefore;
     M.loadingMore = true;
@@ -11841,6 +12257,7 @@ window.__aaTwitchHandoff = null;
       if (M.thread !== threadId || M.historySeq !== threadSeq) return;
       M.hasMore = d.has_more; M.nextBefore = d.next_before;
       prependFlow(d.messages);
+      scanReceiptBubbles(threadId);
     } catch (err) {
       if (M.thread === threadId && M.historySeq === threadSeq) toast(err.message || 'Could not load older messages.');
     } finally {
@@ -12030,7 +12447,7 @@ window.__aaTwitchHandoff = null;
   });
   document.addEventListener('click', async (e) => {
     if (e.target.closest('#msg-ap-upgrade')) { show('premium'); return; }
-    if (e.target.closest('#msg-ap-close')) { q('#msg-ap-panel').classList.add('hidden'); return; }
+    if (e.target.closest('#msg-ap-close')) { q('#msg-ap-panel').classList.add('hidden'); if (M.thread) scanReceiptBubbles(M.thread); return; }
     if (e.target.closest('#msg-appearance')) { openPanel(); return; }
     if (e.target.closest('#msg-ap-upload')) { q('#msg-ap-file').click(); return; }
     const tl = e.target.closest('.aa-ap-tile');
@@ -12040,12 +12457,13 @@ window.__aaTwitchHandoff = null;
       paintWall(M.wall); syncPanelState(); return;
     }
     if (e.target.closest('#msg-ap-reset')) { M.wall = { kind: 'default' }; paintWall(M.wall); syncPanelState(); return; }
-    if (e.target.closest('#msg-ap-cancel')) { M.wall = M.prevWall || { kind: 'default' }; paintWall(M.wall); q('#msg-ap-panel').classList.add('hidden'); return; }
+    if (e.target.closest('#msg-ap-cancel')) { M.wall = M.prevWall || { kind: 'default' }; paintWall(M.wall); q('#msg-ap-panel').classList.add('hidden'); if (M.thread) scanReceiptBubbles(M.thread); return; }
     if (e.target.closest('#msg-ap-apply')) {
       try {
         const r = await api('/api/messages/threads/' + M.thread + '/customization', { wallpaper: M.wall }, 'PUT');
         M.wall = r.wallpaper; paintWall(M.wall); toast('Chat appearance saved for this conversation.');
         q('#msg-ap-panel').classList.add('hidden');
+        if (M.thread) scanReceiptBubbles(M.thread);
       } catch (err) {
         if (err.data && err.data.premium) toast('Chat customization is a Premium feature.');
         else toast(err.message);
@@ -12060,14 +12478,37 @@ window.__aaTwitchHandoff = null;
     if (e.target.id === 'msg-ap-dim') { M.wall = { ...(M.wall || {}), dim: Number(e.target.value) }; paintWall(M.wall); }
   });
 
+  // v84: add participants to an existing group. Only my friends are offered;
+  // the server re-verifies friendship, blocks and the 8-person cap.
+  async function aaAddMembers() {
+    if (!M.thread || !M.isGroup) return;
+    const box = q('#msg-addbox');
+    if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
+    let f;
+    try { f = await api('/api/friends'); } catch (err) { toast(err.message); return; }
+    const inGroup = new Set([...M.memberMap.keys()]);
+    const candidates = (f.friends || []).filter((x) => !inGroup.has(String(x.id)));
+    box.innerHTML = '<b style="font-size:13px">Add to ' + esc(q('#msg-thread-title').textContent || 'group') + '</b>' +
+      (candidates.length
+        ? candidates.map((x) => `<label><input type="checkbox" value="${x.id}" class="msg-addpick"> ${esc(aaNameOf(x.id, x))}</label>`).join('')
+        : '<span class="muted" style="font-size:12.5px">Every friend is already in this group.</span>') +
+      '<span class="cm-set-row"><button class="mini" type="button" id="msg-add-go"' + (candidates.length ? '' : ' disabled') + '>Add</button>' +
+      '<button class="mini util-btn" type="button" id="msg-add-cancel">Cancel</button></span>';
+    box.classList.remove('hidden');
+  }
+
   // ---- composer / thread chrome handlers --------------------------------------
   document.addEventListener('click', async (e) => {
     if (e.target.closest('#msg-new')) {
       const box = q('#msg-newbox');
       if (!box.classList.contains('hidden')) { box.classList.add('hidden'); return; }
       const f = await api('/api/friends');
+      // v84: one client_id per compose session. A double-click, an impatient
+      // second tap or a retried request re-presents the SAME id, so the server
+      // returns the group that already exists instead of creating a twin.
+      M.newGroupId = newClientId();
       box.innerHTML = '<input type="text" id="msg-group-name" placeholder="Group name (leave empty for a DM)" maxlength="60">' +
-        ((f.friends || []).length ? (f.friends || []).map((x) => `<label><input type="checkbox" value="${x.id}" class="msg-pick"> @${esc(x.username)}</label>`).join('') : '<span class="muted" style="font-size:12.5px">Messages start between friends — add friends first.</span>') +
+        ((f.friends || []).length ? (f.friends || []).map((x) => `<label><input type="checkbox" value="${x.id}" class="msg-pick"> ${esc(aaNameOf(x.id, x))}</label>`).join('') : '<span class="muted" style="font-size:12.5px">Messages start between friends — add friends first.</span>') +
         '<button class="mini" type="button" data-msg-go>Start</button>';
       box.classList.remove('hidden');
       return;
@@ -12110,20 +12551,56 @@ window.__aaTwitchHandoff = null;
       return;
     }
     if (e.target.closest('#msg-reply-x')) { M.replyTo = null; q('#msg-replychip').classList.remove('on'); return; }
-    if (e.target.closest('#msg-back')) { q('#msg-thread').classList.add('hidden'); q('#view-messages').classList.remove('thread-open'); M.thread = null; M.historySeq++; M.hasMore = false; M.nextBefore = null; M.loadingMore = false; return; }
+    if (e.target.closest('#msg-back')) {
+      q('#msg-thread').classList.add('hidden'); q('#view-messages').classList.remove('thread-open');
+      M.thread = null; M.historySeq++; M.hasMore = false; M.nextBefore = null; M.loadingMore = false;
+      if (M.readObserver) M.readObserver.disconnect();
+      M.readObserverThread = null; M.observedReceiptBubbles = new WeakSet(); clearReceiptReadTimers();
+      return;
+    }
     const row = e.target.closest('[data-thread]');
     if (row) { msgOpen(row.dataset.thread); return; }
     if (e.target.closest('[data-msg-go]')) {
-      const name = (q('#msg-group-name').value || '').trim();
+      const go = e.target.closest('[data-msg-go]');
+      // v84 double-submit guard: the button locks for the whole request, so one
+      // compose session can only ever produce one group. (The server is also
+      // idempotent on client_id — this just stops the duplicate request.)
+      if (M.groupBusy) return;
+      M.groupBusy = true;
+      if (go) { go.disabled = true; go.textContent = 'Starting…'; }
+      const name = (q('#msg-group-name') ? q('#msg-group-name').value : '').trim();
       const ids = [...document.querySelectorAll('.msg-pick:checked')].map((c) => c.value);
       try {
         if (!name && ids.length === 1) { await window.msgOpenDmWith(ids[0]); q('#msg-newbox').classList.add('hidden'); return; }
-        const d = await api('/api/messages/threads/group', { name, member_ids: ids }, 'POST');
+        const d = await api('/api/messages/threads/group',
+          { name, member_ids: ids, client_id: M.newGroupId || null }, 'POST');
         q('#msg-newbox').classList.add('hidden');
         await msgLoadList(); await msgOpen(d.id);
       } catch (err) { toast(err.message); }
+      finally {
+        M.groupBusy = false;
+        if (go && go.isConnected) { go.disabled = false; go.textContent = 'Start'; }
+      }
       return;
     }
+    if (e.target.closest('#msg-addmembers')) { aaAddMembers(); return; }
+    if (e.target.closest('#msg-add-go')) {
+      const box = q('#msg-addbox');
+      const ids = [...document.querySelectorAll('.msg-addpick:checked')].map((c) => c.value);
+      if (!ids.length) { toast('Choose at least one friend.'); return; }
+      const go = e.target.closest('#msg-add-go');
+      if (go.disabled) return;
+      go.disabled = true; go.textContent = 'Adding…';
+      try {
+        const r = await api('/api/messages/threads/' + M.thread + '/members', { member_ids: ids }, 'POST');
+        toast(r.added + (r.added === 1 ? ' person added.' : ' people added.'));
+        box.classList.add('hidden');
+        if (M.thread) msgOpen(M.thread);
+      } catch (err) { toast(err.message); }
+      finally { go.disabled = false; go.textContent = 'Add'; }
+      return;
+    }
+    if (e.target.closest('#msg-add-cancel')) { const b = q('#msg-addbox'); if (b) b.classList.add('hidden'); return; }
     if (e.target.closest('#msg-emoji')) { openEmoji(); return; }
     if (e.target.closest('#msg-sticker')) { openStickers(); return; }
     if (e.target.closest('#msg-voice')) { toggleVoice(); return; }
@@ -12206,6 +12683,14 @@ window.__aaTwitchHandoff = null;
   });
   window.addEventListener('offline', () => {
     for (const entry of M.outbox.values()) aaSetSendState(entry, 'failed', 'Offline — not sent.');
+    clearReceiptReadTimers();
+  });
+  window.addEventListener('online', () => {
+    if (M.thread) scanReceiptBubbles(M.thread); // retry only explicit recipient receipts; never re-sends messages
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearReceiptReadTimers();
+    else if (M.thread) scanReceiptBubbles(M.thread);
   });
 
   document.addEventListener('submit', async (e) => {
@@ -12299,9 +12784,9 @@ window.__aaTwitchHandoff = null;
     const bub = document.querySelector(`.msg-bub[data-mid="${mid}"]`); if (!bub) return;
     const grp2 = bub.closest('.msg-grp');
     const mine = !!(grp2 && grp2.classList.contains('mine'));
-    const name = mine ? (me.username || 'you') : ((bub.querySelector('.who') || {}).textContent || '@').replace('@', '');
+    const name = mine ? (me.display_name || me.username || 'you') : (bub.dataset.senderName || 'Artist');
     M.replyTo = { id: mid, name, preview: (bub.dataset.body || '').slice(0, 80) };
-    q('#msg-replychip-t').textContent = 'Replying to @' + name + ': ' + M.replyTo.preview;
+    q('#msg-replychip-t').textContent = 'Replying to ' + name + ': ' + M.replyTo.preview;
     q('#msg-replychip').classList.add('on');
     try { q('#msg-input').focus({ preventScroll: true }); } catch (_) { q('#msg-input').focus(); }
   }
@@ -12313,19 +12798,45 @@ window.__aaTwitchHandoff = null;
     const d = ev.detail; if (d.thread_id !== M.thread) return;
     aaRemoveBubble(document.querySelector(`.msg-bub[data-mid="${d.message_id}"]`));
   });
+  // v84: a message the SERVER has purged (disappearing messages) is removed
+  // from the open thread immediately. The server stopped returning its content
+  // the moment it expired, so a client that was offline simply never sees it.
+  window.addEventListener('aa-chat-disappear', (ev) => {
+    const d = ev.detail || {};
+    const bubble = document.querySelector(`.msg-bub[data-mid="${d.message_id}"]`);
+    if (bubble) { bubble.setAttribute('data-body', ''); aaRemoveBubble(bubble); }
+    if (currentView === 'messages' && !M.thread) msgLoadList();
+  });
+  window.addEventListener('aa-chat-members', (ev) => {
+    const d = ev.detail || {};
+    if (d.thread_id !== M.thread) { if (currentView === 'messages') msgLoadList(); return; }
+    msgOpen(d.thread_id);
+  });
+  window.addEventListener('aa-chat-receipt', (ev) => {
+    const d = ev.detail || {};
+    updateReceiptStatus(d.thread_id, d.message_id, d.status);
+  });
 
-  // realtime: the existing WS hub pushes chat.message — zero polling.
+  // realtime: live messages and receipt transitions — no polling. The sender
+  // also receives their canonical message on other signed-in devices.
   window.addEventListener('aa-chat', (ev) => {
     const { thread_id, message } = ev.detail;
-    const incoming = message.sender_id !== me.id;
+    const incoming = String(message.sender_id) !== String(me.id);
     const viewing = M.thread === thread_id && !q('#msg-thread').classList.contains('hidden') && currentView === 'messages';
+    if (!incoming && message.client_id) {
+      const entry = M.outbox.get(message.client_id);
+      if (entry) {
+        M.outbox.delete(message.client_id);
+        if (M.thread === thread_id) aaDropTemp(entry);
+      }
+    }
     if (incoming) playMsgChime(); // v81 phase 8 (sound toggle; independent of notifications)
     if (viewing) {
       appendFlow(message);
       // v81 phase 9: never yank the scroll — only follow new messages when
       // the reader is already near the bottom (or it is their own send).
       if (!incoming || aaNearBottom()) q('#msg-scroll').scrollTop = q('#msg-scroll').scrollHeight;
-      if (incoming) api('/api/messages/threads/' + thread_id + '/read', {}, 'POST').catch(() => {});
+      if (incoming) scanReceiptBubbles(thread_id);
     } else if (incoming) {
       if (!M.prefsLoaded) loadMsgPrefs();
       if (M.prefs.notifications) toast('@' + ((message.sender && message.sender.username) || 'message') + ': ' + String(message.body || '').slice(0, 60));
@@ -12441,6 +12952,7 @@ window.__aaTwitchHandoff = null;
   // SAME row component (and therefore the same Chat button) as the Friends
   // page. Chat opens or creates the thread, so it works offline too.
   async function cmLoadFriends(feed, empty) {
+    window.aaCmReloadFriends = () => { const f = document.querySelector('#cm-feed'); if (f && f.classList.contains('cm-friends')) cmLoadFriends(f, document.querySelector('#cm-empty') || empty); };
     const d = await api('/api/friends/list');
     const fs = d.friends || [];
     // v80: the Messages entry lives in the section HEADER, not with the rows —
@@ -12467,7 +12979,7 @@ window.__aaTwitchHandoff = null;
     let safety = null;
     try { safety = await api('/api/community/safety'); } catch (_) {}
     // v81 phase 8: message notification + sound preferences (server-persisted)
-    let prefs = { notifications: true, sound: true };
+    let prefs = { notifications: true, sound: true, disappear: 'never' };
     try { prefs = await api('/api/messages/prefs'); } catch (_) {}
     const n = (k) => (safety && Array.isArray(safety[k]) ? safety[k].length : null);
     const count = (k) => (n(k) === null ? '—' : n(k) + (n(k) === 1 ? ' artist' : ' artists'));
@@ -12485,21 +12997,43 @@ window.__aaTwitchHandoff = null;
           '<label class="cm-toggle-row"><span>Message sound<small>The short chime when a message lands. Independent of notifications.</small></span><input type="checkbox" id="cm-pf-sound"' + (prefs.sound ? ' checked' : '') + '></label>' +
           '<span><button type="button" class="mini" id="cm-pf-preview">▶ Preview sound</button></span>' +
         '</div>' +
+        // v84 — DISAPPEARING MESSAGES. Server-enforced; the choice is applied to
+        // NEW messages only, so nothing already in a conversation is deleted by
+        // changing it. The preference belongs to the SENDER of each message.
+        '<div class="cm-set-card cm-set-static">' +
+          '<span class="cm-set-title">Delete chat &amp; disappearing messages</span>' +
+          '<label class="cm-set-row" for="cm-pf-disappear"><span style="font-size:13px">Messages I send disappear…</span>' +
+            '<select id="cm-pf-disappear" aria-label="When my messages disappear">' +
+              '<option value="view"' + (prefs.disappear === 'view' ? ' selected' : '') + '>After viewing</option>' +
+              '<option value="24h"' + (prefs.disappear === '24h' ? ' selected' : '') + '>After 24 hours</option>' +
+              '<option value="never"' + (prefs.disappear !== 'view' && prefs.disappear !== '24h' ? ' selected' : '') + '>Never</option>' +
+            '</select></label>' +
+          '<span class="cm-set-copy">After viewing — the message is removed once every member of that conversation has actually displayed it. ' +
+            'After 24 hours — it is removed 24 hours after you send it, whether or not it was opened. Never — messages stay until they are deleted normally. ' +
+            'The rule is applied by the server to the messages you send from now on; your choice never deletes anyone else\'s message, and messages already sent keep the setting they were sent with. ' +
+            'In groups, “after viewing” waits for every member, so one person opening the chat early cannot remove a message the others have not seen.</span>' +
+        '</div>' +
         '<div class="cm-set-card cm-set-static">' +
           '<span class="cm-set-title">Community guidelines</span>' +
           '<span class="cm-set-copy">Share your own work and credit collaborations · critique the art, never the artist · no harassment, hate or plagiarism · report anything that breaks these — moderators see every report.</span>' +
         '</div>' +
       '</div>';
     const pfN = feed.querySelector('#cm-pf-notif'), pfS = feed.querySelector('#cm-pf-sound'), pfP = feed.querySelector('#cm-pf-preview');
+    const pfD = feed.querySelector('#cm-pf-disappear');
     const savePrefs = async () => {
       try {
-        const r = await api('/api/messages/prefs', { notifications: pfN.checked, sound: pfS.checked }, 'PUT');
+        const r = await api('/api/messages/prefs',
+          { notifications: pfN.checked, sound: pfS.checked,
+            disappear: pfD ? pfD.value : undefined }, 'PUT');
         if (window.aaMsgPrefs) window.aaMsgPrefsSet(r); // the chat layer shares the same truth
         toast('Message preferences saved.');
       } catch (err) { toast((err && err.message) || 'Could not save preferences.'); }
     };
     if (pfN) pfN.addEventListener('change', savePrefs);
     if (pfS) pfS.addEventListener('change', savePrefs);
+    // Saving the disappearing choice is explicit: the copy states the scope, and
+    // nothing already sent is touched.
+    if (pfD) pfD.addEventListener('change', savePrefs);
     if (pfP) pfP.addEventListener('click', () => { if (window.aaPlayMsgChime) window.aaPlayMsgChime(); });
     empty.classList.add('hidden');
   }

@@ -1649,6 +1649,23 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
         msg_notifications boolean NOT NULL DEFAULT true,
         msg_sound boolean NOT NULL DEFAULT true,
         updated_at timestamptz NOT NULL DEFAULT now())`],
+    // v82 per-message, per-recipient delivery/read receipts. NULL timestamps
+    // deliberately mean unacknowledged; no send-side event is treated as delivery.
+    ['v82 message_receipts (persistent per-recipient delivery/read state)',
+     `CREATE TABLE IF NOT EXISTS message_receipts (
+        message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        recipient_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        delivered_at timestamptz,
+        read_at timestamptz,
+        legacy_read boolean NOT NULL DEFAULT false,
+        PRIMARY KEY (message_id, recipient_id),
+        CONSTRAINT ck_message_receipt_read_requires_delivery
+          CHECK (read_at IS NULL OR delivered_at IS NOT NULL))`],
+    ['v82 message_receipts legacy cursor compatibility column',
+     `ALTER TABLE message_receipts ADD COLUMN IF NOT EXISTS legacy_read boolean NOT NULL DEFAULT false`],
+    ['v82 message_receipts unread lookup index',
+     `CREATE INDEX IF NOT EXISTS idx_message_receipts_recipient_unread
+        ON message_receipts (recipient_id, message_id) WHERE read_at IS NULL AND legacy_read=false`],
     // One OPEN 3v3 team invite per (inviter -> friend): the partial unique
     // index is the race-proof backstop behind the endpoint's dup check.
     ['v81 one open mm_team_invite per pair',
@@ -1662,6 +1679,72 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
       CREATE UNIQUE INDEX IF NOT EXISTS uq_mm_team_invite_open
         ON notifications (user_id, (payload->>'from_user_id'))
         WHERE type = 'mm_team_invite' AND payload->>'handled' IS NULL`],
+    // ---------------- v84 ----------------
+    // Disappearing messages. The preference is per user; the mode is SNAPSHOT
+    // onto each message at send time, so changing the setting only affects new
+    // messages and never rewrites or deletes history. Nothing here is
+    // destructive: every step is ADD COLUMN / CREATE ... IF NOT EXISTS.
+    ['v84 user_message_prefs.msg_disappear (disappearing-message preference)',
+     `ALTER TABLE user_message_prefs ADD COLUMN IF NOT EXISTS msg_disappear text NOT NULL DEFAULT 'never'`],
+    ['v84 disappearing-message mode check',
+     `DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_msg_disappear_mode') THEN
+          ALTER TABLE user_message_prefs ADD CONSTRAINT ck_msg_disappear_mode
+            CHECK (msg_disappear IN ('never','view','24h'));
+        END IF;
+      END $$`],
+    ['v84 messages.disappear_mode (per-message snapshot)',
+     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS disappear_mode text`],
+    ['v84 messages.expires_at (server-side expiry timestamp)',
+     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS expires_at timestamptz`],
+    ['v84 messages.purged_at (content already removed)',
+     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS purged_at timestamptz`],
+    ['v84 message disappear-mode check',
+     `DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_message_disappear_mode') THEN
+          ALTER TABLE messages ADD CONSTRAINT ck_message_disappear_mode
+            CHECK (disappear_mode IS NULL OR disappear_mode IN ('never','view','24h'));
+        END IF;
+      END $$`],
+    ['v84 message expiry index (sweeper + history filter)',
+     `CREATE INDEX IF NOT EXISTS idx_messages_expiry
+        ON messages (expires_at) WHERE purged_at IS NULL AND expires_at IS NOT NULL`],
+    // v84 personal friend display names: the OWNER's private label only.
+    ['v84 friend_aliases (per-user friend display names)',
+     `CREATE TABLE IF NOT EXISTS friend_aliases (
+        owner_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        friend_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        alias text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT friend_aliases_pkey PRIMARY KEY (owner_id, friend_id),
+        CONSTRAINT ck_friend_alias_not_self CHECK (owner_id <> friend_id),
+        CONSTRAINT ck_friend_alias_length CHECK (char_length(alias) BETWEEN 1 AND 40))`],
+    // v84 idempotent group creation (double-submit → one group).
+    ['v84 conversations.client_id (group create dedupe)',
+     `ALTER TABLE conversations ADD COLUMN IF NOT EXISTS client_id text`],
+    ['v84 one group per (creator, client_id)',
+     `CREATE UNIQUE INDEX IF NOT EXISTS uq_group_client_id
+        ON conversations (created_by, client_id) WHERE is_group AND client_id IS NOT NULL`],
+    // v84 a purged (disappeared) message keeps its row for ordering, replies
+    // and receipts, but its body is emptied. The shipped 1..4000 CHECK would
+    // reject that, so it is replaced by the same rule with one explicit
+    // exception: an empty body is legal ONLY when purged_at is set. No other
+    // insert can store an empty message (the API still rejects those).
+    ['v84 messages body check allows an emptied, purged body',
+     `DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='messages_body_check') THEN
+          ALTER TABLE messages DROP CONSTRAINT messages_body_check;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='ck_messages_body_purge_aware') THEN
+          ALTER TABLE messages ADD CONSTRAINT ck_messages_body_purge_aware
+            CHECK ((purged_at IS NOT NULL AND char_length(body) <= 4000)
+                OR (char_length(body) BETWEEN 1 AND 4000));
+        END IF;
+      END $$`],
+    // v84 a room can be explicitly CANCELLED (Arena-wide match cleanup) without
+    // touching its battle history.
+    ['v84 room_status gains cancelled',
+     `ALTER TYPE room_status ADD VALUE IF NOT EXISTS 'cancelled'`],
 ];
   const migrationFailures = [];
   for (const [label, sql] of MIGRATION_STEPS) {
@@ -1684,16 +1767,18 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
         EXISTS(SELECT 1 FROM pg_indexes WHERE indexname='uq_one_active_seat_per_user') AS seat_guard,
         EXISTS(SELECT 1 FROM pg_indexes WHERE indexname='uq_one_challenge_per_battle') AS challenge_guard,
         EXISTS(SELECT 1 FROM pg_indexes WHERE indexname='uq_one_result_per_battle') AS result_guard,
-        EXISTS(SELECT 1 FROM pg_indexes WHERE indexname='uq_randomizer_element_name') AS pool_guard`);
+        EXISTS(SELECT 1 FROM pg_indexes WHERE indexname='uq_randomizer_element_name') AS pool_guard,
+        EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='message_receipts') AS receipt_table,
+        EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='message_receipts' AND column_name='legacy_read') AS receipt_legacy_col`);
     const s = v.rows[0];
     schemaState = Object.entries(s).filter(([, ok]) => !ok).map(([k]) => k);
     if (schemaState.length === 0 && migrationFailures.length === 0) {
-      console.log('MIGRATE v44/v45: schema verified OK (deleted_at, rematch_requests, seat/challenge/result/pool guards all present)');
+      console.log('MIGRATE schema verified OK (core guards plus persistent message receipts present)');
     } else {
       console.error('[migrate] SCHEMA INCOMPLETE after startup — missing: ' +
         (schemaState.join(', ') || 'none') +
         (migrationFailures.length ? '; failed steps: ' + migrationFailures.join(' | ') : '') +
-        '. If this is a permissions problem, run server/migrations-v45.sql as the database owner.');
+        '. If this is a permissions problem, run the matching server migration SQL as the database owner.');
     }
   } catch (e) {
     console.error('[migrate] verification query failed:', e.message);
@@ -1701,6 +1786,39 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
   // Phase 6: self-seed the randomizer word pool (no-op when already loaded).
   try { await ensureRandomizerSeed(); }
   catch (e) { console.error('[seed] randomizer pool seeding failed:', e.message); }
+
+  // v84: server-side disappearing-message sweeper. It settles anything that
+// expired while the process was down on boot, then every 30 s. Expiry is
+// decided by this server clock only — never by a browser timer.
+require('./disappearing').startSweeper({
+  pool,
+  onPurged: async (rows) => {
+    // Tell every member of each affected conversation so any open thread drops
+    // the content immediately. Members are read fresh: a recipient who was
+    // offline when the message expired learns about it on their next connect
+    // because the row is already purged in the database.
+    const byConv = new Map();
+    for (const row of rows) {
+      const key = String(row.conversation_id);
+      if (!byConv.has(key)) byConv.set(key, []);
+      byConv.get(key).push(row.id);
+    }
+    for (const [conversationId, ids] of byConv) {
+      try {
+        const { rows: members } = await pool.query(
+          `SELECT user_id FROM conversation_members WHERE conversation_id = $1`, [conversationId]);
+        for (const m of members) {
+          for (const messageId of ids) {
+            require('./realtime').sendToUser(m.user_id, {
+              type: 'chat.disappear', thread_id: conversationId, message_id: messageId });
+          }
+        }
+      } catch (err) {
+        console.error('[disappear] fan-out failed:', err.message);
+      }
+    }
+  },
+});
 });
 // Phase 5: the real-time hub (WebSocket) shares this HTTP server — no
 // second port, no second process.

@@ -151,6 +151,43 @@ async function main() {
   assert.equal(notif.rowCount, 1, 'mm_team_invite notification insert failed');
   await asApp(`DELETE FROM notifications WHERE id = $1`, [notif.rows[0].id]);
   console.log('PASS sweeper query + new notification vocabulary under DML-only role');
+
+  // ---- 7. a disappearing message can actually be purged by the app role ----
+  // The shipped 1..4000 body CHECK made every purge fail under DML-only rights,
+  // silently leaving expired content on disk. fresh schema.sql must install
+  // ck_messages_body_purge_aware so the real purgeExpired() works with no DDL.
+  const { purgeExpired } = require('../disappearing');
+  const appPool = new Client({ connectionString: APP_URL });
+  await appPool.connect();
+  try {
+    const { rows: [conv] } = await appPool.query(
+      `INSERT INTO conversations (is_group, name, created_by) VALUES (true,'purge probe',$1) RETURNING id`,
+      [reg.body.user.id]);
+    const { rows: [msg] } = await appPool.query(
+      `INSERT INTO messages (conversation_id, sender_id, body, expires_at)
+       VALUES ($1,$2,'purge me',$3) RETURNING id`,
+      [conv.id, reg.body.user.id, new Date(Date.now() - 60000)]);
+    const purged = await purgeExpired(appPool, { limit: 50 });
+    assert(purged.some((r) => r.id === msg.id), 'purgeExpired did not purge the expired message');
+    const after = await appPool.query(`SELECT body, purged_at FROM messages WHERE id=$1`, [msg.id]);
+    assert.equal(after.rows[0].purged_at !== null, true, 'purged message has no purged_at');
+    assert.equal(after.rows[0].body, '', 'purged message still carries its body');
+    // and the original length rule still holds for a live message
+    await assert.rejects(
+      () => appPool.query(`INSERT INTO messages (conversation_id, sender_id, body)
+                           VALUES ($1,$2,'')`, [conv.id, reg.body.user.id]),
+      /ck_messages_body_purge_aware/,
+      'an unpurged empty body must still be rejected');
+    await appPool.query(`DELETE FROM messages WHERE conversation_id=$1`, [conv.id]);
+    await appPool.query(`DELETE FROM conversations WHERE id=$1`, [conv.id]);
+  } finally {
+    await appPool.end();
+  }
+  // the cancellation status the Arena-wide cleanup writes must exist too
+  const cancelled = await asApp(`SELECT 1 FROM pg_type t JOIN pg_enum e ON e.enumtypid=t.oid
+    WHERE t.typname='room_status' AND e.enumlabel='cancelled'`);
+  assert.equal(cancelled.rowCount, 1, 'fresh schema missing room_status value \'cancelled\'');
+  console.log('PASS disappearing purge + cancelled room status work under DML-only role');
 }
 main()
   .then(() => console.log('PASS schema bootstrap: fresh schema.sql + least-privilege role is runtime-complete'))

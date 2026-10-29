@@ -1,0 +1,17 @@
+== Phase A: artarena_test on :3210 and :3000 ==
+servers up
+PASS  unit message-receipts.test.js (pass=7 fail=0)
+PASS  unit message-date-utils.test.js (pass=5 fail=0)
+PASS  unit disappearing.test.js (pass=6 fail=0)
+PASS  messages-core
+PASS  community-v84
+PASS  room-regressions
+PASS  schema-bootstrap
+PASS  community-v84-ui
+PASS  browser-regressions
+PASS  navigation-return
+== Phase B: art_arena on :3000 (premium) + 5432 proxy ==
+server up (art_arena)
+PASS  chat-core
+PASS  community-core
+== SUMMARY ==
