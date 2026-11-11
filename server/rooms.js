@@ -42,7 +42,8 @@ const { pool, HttpError, ah, requireAuth, premiumOf, avatarUrlOf,
 } = require('./lib');
 const rt = require('./realtime');
 const { lockChallengeCore, varyPalette } = require('./challenge');
-const { notifyUser } = require('./notify'); // v52: the ONE notifier (rematch requests)
+const { lockRoomThenBattle, lockRoomById } = require('./lock-order'); // v84: canonical lock order
+const { notifyUser, pushNotification } = require('./notify'); // v52: the ONE notifier (rematch requests)
 const { finishBattleIfDue, decideBattleIfDue, voteState, announce } = require('./battle-end');
 
 const router = express.Router();
@@ -632,20 +633,22 @@ async function flipCountdownDown(battleId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows: br } = await client.query(
-      `SELECT b.id, b.status, b.countdown_ends_at, b.time_limit_seconds, b.room_id
-         FROM battles b WHERE b.id = $1 FOR UPDATE`, [battleId]
-    );
-    const b = br[0];
-    if (!b || b.status !== 'countdown' || !b.countdown_ends_at) {
+    // v84 CORRECTION — CANONICAL LOCK ORDER (room, THEN battle).
+    // This used to lock the battle first and the room afterwards, which is the
+    // exact inversion that lets a cancellation (room → battle) deadlock with a
+    // countdown flip. lockRoomThenBattle() locks room-first and revalidates the
+    // pair under both locks before anything is decided.
+    const locked = await lockRoomThenBattle(client, battleId, {
+      battleCols: 'id, status, countdown_ends_at, time_limit_seconds, room_id',
+      roomCols: 'id, code, status',
+    });
+    const b = locked.battle;
+    const room = locked.room;
+    if (!locked.ok || !b || b.status !== 'countdown' || !b.countdown_ends_at) {
       await client.query('COMMIT');
       return null;
     }
-    const { rows: rr } = await client.query(
-      `SELECT id, code, status FROM battle_rooms WHERE id = $1 FOR UPDATE`, [b.room_id]
-    );
-    const room = rr[0];
-    if (!room || !['starting', 'lobby'].includes(room.status)) {
+    if (!['starting', 'lobby'].includes(room.status)) {
       await client.query('COMMIT');
       return null;
     }
@@ -1532,12 +1535,24 @@ router.post('/:code/request-join', ah(async (req, res) => {
         LIMIT 1`, [room.host_id, room.code, req.user.id]
     );
     if (dup.rows.length) { await client.query('COMMIT'); throw new HttpError(409, 'You already have a pending request for this room.'); }
-    await notifyUser(room.host_id, 'join_request', {
+    // v84: pass the caller's transaction so the notification is inserted in
+    // the SAME transaction as the duplicate check above (before this change
+    // notifyUser used the pool and ran outside it), and so notification
+    // creation coordinates with match cancellation via the shared advisory
+    // key taken inside that transaction.
+    const jr = await notifyUser(room.host_id, 'join_request', {
       room_code: room.code, room_name: room.name || null, battle_mode: room.battle_mode || '1v1',
       requester_user_id: req.user.id, requester_username: req.user.username, requester_display_name: req.user.display_name,
       requester_avatar_key: null,
-    });
+    }, { client, deferPush: true });
     await client.query('COMMIT');
+    // Announce only now that the row is durable — a rolled-back request must
+    // never ring the host's bell.
+    if (jr) pushNotification(room.host_id, 'join_request', {
+      room_code: room.code, room_name: room.name || null, battle_mode: room.battle_mode || '1v1',
+      requester_user_id: req.user.id, requester_username: req.user.username, requester_display_name: req.user.display_name,
+      requester_avatar_key: null,
+    }, jr);
   } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
   rt.sendToUser(room.host_id, { type: 'join_request.incoming', room_code: room.code });
   res.status(201).json({ ok: true, room_code: room.code });
@@ -2260,6 +2275,33 @@ router.post('/:code/rematch/accept', ah(async (req, res) => {
   let requester = null;
   try {
     await client.query('BEGIN');
+    // v84 CORRECTION — CANONICAL LOCK ORDER.
+    // This path used to lock the rematch_requests row FIRST and reach the room
+    // only through plain UPDATEs, i.e. room state was read outside any lock
+    // (the `room` above comes from an unlocked roomByCode()). Cancellation
+    // locks battle_rooms first, so an acceptance racing it could re-seat
+    // players, reset the room to 'lobby' and mint a new battle for a room that
+    // had just been cancelled — the new battle would then sit outside the
+    // cancellation sweep. The room is now locked FIRST, and every decision
+    // below is taken against the locked row.
+    const lockedRoom = await lockRoomById(client, room.id);
+    if (!lockedRoom) throw new HttpError(404, 'Room not found.');
+    if (lockedRoom.deleted_at) throw new HttpError(409, 'That room no longer exists.');
+    if (lockedRoom.status === 'cancelled')
+      throw new HttpError(409, 'This room was cancelled — the rematch cannot be started.');
+    // v64: re-check the mode on the LOCKED row, not the unlocked copy above.
+    if (lockedRoom.battle_mode === '3v3')
+      throw new HttpError(409, '3v3 team battles are single matches — open a new room to run it back.');
+
+    // The previous battle must still be the completed one (revalidated under
+    // the room lock: completion/cancellation both take this lock first now).
+    {
+      const { rows: prev } = await client.query(
+        `SELECT status FROM battles WHERE room_id = $1 ORDER BY created_at DESC LIMIT 1`, [room.id]);
+      if (!prev[0] || prev[0].status !== 'complete')
+        throw new HttpError(409, 'A rematch is only available after the battle is completed.');
+    }
+
     const { rows: reqRows } = await client.query(
       `SELECT r.id, r.from_user_id, u.username, u.display_name
          FROM rematch_requests r JOIN users u ON u.id = r.from_user_id
@@ -2467,4 +2509,4 @@ async function canViewRoom(code, user) {
     : { ok: false, reason: 'You do not have access to that room.' };
 }
 
-module.exports = { router, canViewRoom, roomByCode, roomPayload, battleChallengePayload, createMatchRoom, createRoomForUser, startCountdownSweeper, startRematchSweeper, activeRoomOf, pickSeatForJoin, newRoomCode };
+module.exports = { router, canViewRoom, roomByCode, roomPayload, battleChallengePayload, createMatchRoom, createRoomForUser, startCountdownSweeper, startRematchSweeper, activeRoomOf, pickSeatForJoin, newRoomCode, flipCountdownDown }; // v84: exported so concurrency tests drive the real countdown path

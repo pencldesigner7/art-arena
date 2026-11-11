@@ -71,6 +71,8 @@ async function bumpStats(client, userId, outcome) {
   if (sql) await client.query(sql, [userId]);
 }
 
+const { lockRoomThenBattle } = require('./lock-order'); // v84: canonical lock order
+
 const VOTING_WINDOW_S = Number(process.env.VOTING_WINDOW_S || 120); // v58: 2-minute Community Voting window (env-overridable test seam; default unchanged)
 
 /**
@@ -89,14 +91,18 @@ async function finishBattleIfDue(battleId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows: br } = await client.query(
-      `SELECT b.id, b.status, b.official_end_time, b.result_method, b.room_id, r.code
-         FROM battles b JOIN battle_rooms r ON r.id = b.room_id
-        WHERE b.id = $1 FOR UPDATE OF b`,
-      [battleId]
-    );
-    const b = br[0];
-    if (!b || b.status !== 'active' || !b.official_end_time ||
+    // v84 CORRECTION — CANONICAL LOCK ORDER (room, THEN battle).
+    // This used to lock only the battle (`FOR UPDATE OF b`) through a JOIN and
+    // then lock the room inside decideInTx(): battle-first, room-second. A
+    // cancellation holds room→battle, so the two could deadlock on the same
+    // match. The room is now locked first and the pair is revalidated under
+    // both locks; `decideInTx`'s own room lock is then a no-op re-lock.
+    const locked = await lockRoomThenBattle(client, battleId, {
+      battleCols: 'id, status, official_end_time, result_method, room_id',
+      roomCols: 'id, code, status, battle_mode',
+    });
+    const b = locked.battle ? { ...locked.battle, code: locked.room ? locked.room.code : null } : null;
+    if (!locked.ok || !b || b.status !== 'active' || !b.official_end_time ||
         new Date(b.official_end_time).getTime() > Date.now()) {
       await client.query('COMMIT');
       return null;
@@ -150,15 +156,19 @@ async function decideBattleIfDue(battleId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows: br } = await client.query(
-      `SELECT b.id, b.status, b.voting_ends_at, b.result_method, b.room_id,
-              r.code, r.battle_mode
-         FROM battles b JOIN battle_rooms r ON r.id = b.room_id
-        WHERE b.id = $1 FOR UPDATE OF b`,
-      [battleId]
-    );
-    const b = br[0];
-    if (!b || b.status !== 'judging' || !b.voting_ends_at ||
+    // v84 CORRECTION — same canonical order as finishBattleIfDue(): room
+    // first, then the battle, then revalidate. `battle_mode` comes from the
+    // room row we now hold locked rather than from an unlocked JOIN read.
+    const locked = await lockRoomThenBattle(client, battleId, {
+      battleCols: 'id, status, voting_ends_at, result_method, room_id',
+      roomCols: 'id, code, status, battle_mode',
+    });
+    const b = locked.battle ? {
+      ...locked.battle,
+      code: locked.room ? locked.room.code : null,
+      battle_mode: locked.room ? locked.room.battle_mode : null,
+    } : null;
+    if (!locked.ok || !b || b.status !== 'judging' || !b.voting_ends_at ||
         new Date(b.voting_ends_at).getTime() > Date.now()) {
       await client.query('COMMIT');
       return null;

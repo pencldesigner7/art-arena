@@ -110,14 +110,22 @@ async function acknowledgeReceipts(me, threadId, rawIds, event) {
       return result;
     }
 
-    // Lazily snapshot every recipient for a verified legacy message. The
-    // old cursor is stored only in legacy_read (never as a receipt timestamp),
-    // and this preserves group aggregation without a startup-time table scan.
+    // Lazily snapshot recipients for a verified LEGACY message — one that has
+    // no receipt rows at all (sent before the receipt system existed). The old
+    // cursor is stored only in legacy_read, never as a receipt timestamp.
+    //
+    // v84 correction: the snapshot is skipped for any message that already has
+    // receipts. Without this, a member added to a group later would acquire a
+    // receipt row the first time anybody acknowledged an older message, and a
+    // 'view'-mode message could then be held open (or its meaning changed) by
+    // somebody it was never sent to. Intended recipients are the ones captured
+    // at send time, and they stay the only ones that matter.
     await db.query(
       `INSERT INTO message_receipts (message_id, recipient_id, legacy_read)
        SELECT m.id, cm.user_id, COALESCE(m.created_at <= cm.last_read_at, false)
          FROM messages m JOIN conversation_members cm ON cm.conversation_id=m.conversation_id
         WHERE m.conversation_id=$1 AND m.id=ANY($2::uuid[]) AND cm.user_id<>m.sender_id
+          AND NOT EXISTS (SELECT 1 FROM message_receipts x WHERE x.message_id = m.id)
        ON CONFLICT (message_id, recipient_id) DO NOTHING`, [threadId, validIds]);
 
     const beforeRows = await receiptRowsForMessages(db, validIds, true);
@@ -237,13 +245,20 @@ router.get('/threads', ah(async (req, res) => {
          LEFT JOIN message_receipts mr ON mr.message_id=m.id AND mr.recipient_id=$2
         WHERE m.conversation_id=$1 AND m.sender_id<>$2
           AND m.purged_at IS NULL
+          AND (m.expires_at IS NULL OR m.expires_at > now())
           AND ((mr.message_id IS NULL AND (cm.last_read_at IS NULL OR m.created_at>cm.last_read_at))
             OR (mr.message_id IS NOT NULL AND mr.read_at IS NULL AND mr.legacy_read=false))`,
       [c.id, me]);
     const { rows: [last] } = await pool.query(
-      `SELECT id, body, sender_id, created_at, purged_at, disappear_mode
+      `SELECT id, body, sender_id, created_at, purged_at, disappear_mode, expires_at
          FROM messages WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1`, [c.id]);
-    if (last && last.purged_at) last.body = '';
+    // A purged OR already-expired message never supplies a preview: the sweeper
+    // may be up to one interval behind, and the text must not be readable
+    // through the conversation list in the meantime.
+    if (last && (last.purged_at || (last.expires_at && new Date(last.expires_at) <= new Date()))) {
+      last.body = '';
+      if (last.expires_at && !last.purged_at) last.purged_at = last.expires_at;
+    }
     out.push(threadShape(c, members, me, last, un.n,
       await aliasesFor(me, members.map((m) => m.user_id))));
   }
@@ -590,7 +605,11 @@ router.post('/threads/:id/messages', ah(async (req, res) => {
     // recipient's own toggle (default ON). The realtime push above is not a
     // notification — the client gates toast/sound on the same prefs.
     if ((await messagePrefs(m.user_id)).notifications) {
-      notifyUser(m.user_id, 'message', { thread_id: id, from_username: meRow.username, preview: body.slice(0, 80), actor: me });
+      // v84 correction: `message_id` lets the purge path remove this preview
+      // the moment the message itself disappears (older rows fall back to a
+      // thread + exact-preview match).
+      notifyUser(m.user_id, 'message', { thread_id: id, message_id: msg.id,
+        from_username: meRow.username, preview: body.slice(0, 80), actor: me });
     }
   }
   const statuses = await receiptStatusMap(pool, [msg.id]);

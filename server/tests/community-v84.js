@@ -393,29 +393,33 @@ function pass(label) { console.log('  ✓ ' + label); }
     `INSERT INTO matchmaking_queue (user_id, prefs, status) VALUES ($1,'{"battle_mode":"1v1"}'::jsonb,'queued') RETURNING id`,
     [mgr2.id]))[0];
 
+  // v84 correction: the script now reports with --json and only ever touches
+  // records tied to the matches it is cancelling. tests/cancel-restore.js
+  // proves the targeting and the restore in depth; this is the smoke level.
   const script = path.join(__dirname, '..', 'cancel-matches.js');
-  const run = (apply) => {
-    const out = execFileSync(process.execPath, apply ? [script, '--apply'] : [script],
+  const run = (...args) => {
+    const out = execFileSync(process.execPath, [script, ...args, '--json'],
       { env: { ...process.env, DATABASE_URL: testDbUrl }, encoding: 'utf8' });
-    const line = out.split('\n').find((l) => l.startsWith('REPORT '));
-    assert.ok(line, 'the script prints a machine-readable report');
-    return JSON.parse(line.slice('REPORT '.length));
+    return JSON.parse(out.slice(out.indexOf('{')));
   };
 
-  const dry = run(false);
-  assert.equal(dry.applied, false, 'dry run changes nothing');
+  const dry = run();
+  assert.equal(dry.mode, 'cancel-dry-run', 'dry run reports its mode');
+  assert.equal(dry.run_id, null, 'a dry run has no run id');
   let st = await rows(`SELECT status, deleted_at FROM battle_rooms WHERE id=$1`, [liveRoom.id]);
   assert.equal(st[0].status, 'lobby', 'dry run leaves the room alone');
 
-  const applied = run(true);
-  assert.equal(applied.applied, true);
+  const applied = run('--apply');
+  assert.equal(applied.mode, 'cancel');
+  assert.ok(applied.run_id, 'apply reports a run id');
   st = await rows(`SELECT status, deleted_at FROM battle_rooms WHERE id=$1`, [liveRoom.id]);
   assert.equal(st[0].status, 'cancelled', 'live room cancelled');
   assert.ok(st[0].deleted_at, 'cancelled room is removed from lists (deleted_at)');
   let bst = await rows(`SELECT status FROM battles WHERE id=$1`, [liveBattle.id]);
   assert.equal(bst[0].status, 'cancelled', 'open battle cancelled');
+  // a queued row that is not attached to any cancelled match is NOT cancelled
   let qst = await rows(`SELECT status FROM matchmaking_queue WHERE id=$1`, [q.id]);
-  assert.equal(qst[0].status, 'cancelled', 'queue row cancelled');
+  assert.equal(qst[0].status, 'queued', 'an unattached queue row is left alone');
   // history preserved
   const hist = await rows(`SELECT status FROM battles WHERE id=$1`, [doneBattle.id]);
   assert.equal(hist[0].status, 'complete', 'completed battle history is untouched');
@@ -424,25 +428,31 @@ function pass(label) { console.log('  ✓ ' + label); }
   assert.equal(doneRoomStill[0].deleted_at, null, 'an ended room keeps its history row');
   const users = await rows(`SELECT count(*)::int n FROM users WHERE id = ANY($1::uuid[])`, [[mgr.id, mgr2.id]]);
   assert.equal(users[0].n, 2, 'accounts preserved');
-  pass('cancels live rooms/battles/queue, preserves finished history and accounts');
+  pass('cancels the live match only, preserves finished history, accounts and unattached queue rows');
 
-  // idempotent + reversible
-  const again = run(true);
-  assert.equal(again.rooms, 0, 'second run has nothing left to cancel');
+  // idempotent + genuinely reversible
+  const again = run('--apply');
+  assert.equal(again.total, 0, 'second run has nothing left to cancel');
   const log = await rows(`SELECT entity, entity_id, previous FROM match_cancellation_log WHERE run_id=$1`, [applied.run_id]);
-  assert.ok(log.length >= 3, 'every touched row is snapshotted for restore');
+  assert.ok(log.length >= 2, 'every touched row is snapshotted for restore');
   const roomLog = log.find((l) => l.entity === 'battle_rooms' && l.entity_id === liveRoom.id);
   assert.equal(roomLog.previous.status, 'lobby', 'the snapshot records the exact previous state');
-  pass('cancellation is idempotent and fully reversible from the log');
+  pass('cancellation is idempotent and snapshotted');
 
-  // simulate the restore path
-  await rows(`UPDATE battle_rooms r SET status=(l.previous->>'status')::room_status, deleted_at=null
-                FROM match_cancellation_log l
-               WHERE l.run_id=$1 AND l.entity='battle_rooms' AND l.entity_id=r.id::text`, [applied.run_id]);
+  // the real restore (not a hand-written UPDATE)
+  const previewRestore = run('--restore', applied.run_id);
+  assert.equal(previewRestore.mode, 'restore-dry-run');
+  assert.ok(previewRestore.restored_total >= 2, 'the restore preview lists the records');
+  assert.equal((await rows(`SELECT status FROM battle_rooms WHERE id=$1`, [liveRoom.id]))[0].status,
+    'cancelled', 'the preview changes nothing');
+  const restoredRun = run('--restore', applied.run_id, '--apply');
+  assert.ok(restoredRun.restored_total >= 2, 'records were restored');
   const restored = await rows(`SELECT status, deleted_at FROM battle_rooms WHERE id=$1`, [liveRoom.id]);
   assert.equal(restored[0].status, 'lobby', 'restore returns the room to its previous status');
-  assert.equal(restored[0].deleted_at, null);
-  pass('restore from the audit log works');
+  assert.equal(restored[0].deleted_at, null, 'restore clears the archive marker');
+  assert.equal((await rows(`SELECT status FROM battles WHERE id=$1`, [liveBattle.id]))[0].status,
+    'active', 'restore returns the battle to its previous status');
+  pass('restoration is real: dry run, then applied restore of the exact previous state');
 
   await (await db()).end();
   console.log('\nPASS v84: groups, disappearing messages, private friend names, match cancellation\n');

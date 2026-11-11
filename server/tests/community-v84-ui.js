@@ -88,9 +88,13 @@ const measure = (page) => page.evaluate(() => {
   const rows = [...document.querySelectorAll('#msg-list .msg-row')].map((r) => {
     const b = r.getBoundingClientRect();
     const prev = r.querySelector('.prev');
+    const ps = prev ? getComputedStyle(prev) : null;
     return { left: Math.round(b.left), right: Math.round(b.right),
       prevScroll: prev ? prev.scrollWidth : null, prevClient: prev ? prev.clientWidth : null,
-      ellipsis: prev ? getComputedStyle(prev).textOverflow : null };
+      ellipsis: ps ? ps.textOverflow : null,
+      prevWhite: ps ? ps.whiteSpace : null,
+      prevHeight: prev ? Math.round(prev.getBoundingClientRect().height) : null,
+      prevLine: ps ? parseFloat(ps.lineHeight) || parseFloat(ps.fontSize) * 1.4 : null };
   });
   const bubs = [...document.querySelectorAll('.msg-bub')].map((b) => {
     const box = b.getBoundingClientRect();
@@ -112,6 +116,11 @@ const measure = (page) => page.evaluate(() => {
   const grp = await api(a, '/messages/threads/group', { name: 'UI Squad', member_ids: [b.id, c.id] });
   await api(a, '/messages/threads/' + grp.id + '/messages', { body: 'Token: ' + LONGWORD });
   await api(b, '/messages/threads/' + grp.id + '/messages', { body: 'Link: ' + URLISH });
+  // v84 correction: a single unbroken URL with no spaces at all, in a group and
+  // in a 1:1 — the worst case for a chat layout.
+  const BARE_URL = 'https://example.com/' + 'abcdefghij'.repeat(28);
+  const longUrlGroup = await api(a, '/messages/threads/' + grp.id + '/messages', { body: BARE_URL });
+  const longUrlDm = await api(a, '/messages/threads/' + dm.id + '/messages', { body: BARE_URL });
 
   const browser = await chromium.launch(Object.assign(
     { args: ['--no-sandbox', '--disable-dev-shm-usage'] }, CHROME ? { executablePath: CHROME } : {}));
@@ -144,6 +153,11 @@ const measure = (page) => page.evaluate(() => {
       assert.equal(r.ellipsis, 'ellipsis', `[${label}] preview is set to truncate`);
     }
     assert.ok(list.rows.some((r) => r.prevScroll > r.prevClient), `[${label}] the long preview is actually clipped`);
+    for (const r of list.rows) {
+      assert.equal(r.prevWhite, 'nowrap', `[${label}] previews never wrap`);
+      assert.ok(r.prevHeight <= Math.ceil(r.prevLine * 1.6),
+        `[${label}] preview occupies exactly one line (${r.prevHeight}px of ${r.prevLine}px)`);
+    }
 
     await page.locator('#msg-list .msg-row', { hasText: 'UI Squad' }).first().click();
     await page.waitForSelector('#msg-flow .msg-bub', { timeout: 20000 });
@@ -154,6 +168,44 @@ const measure = (page) => page.evaluate(() => {
     for (const bub of thread.bubs) {
       assert.ok(bub.left >= -1 && bub.right <= vp.width + 1, `[${label}] bubble inside viewport (${bub.left}…${bub.right})`);
       assert.ok(bub.width <= vp.width - 20, `[${label}] bubble not wider than the view (${bub.width})`);
+    }
+
+    // a single unbroken URL must wrap INSIDE its bubble, never stretch it
+    const urlBubs = await page.evaluate(() => {
+      const out = [];
+      for (const bub of document.querySelectorAll('#msg-flow .msg-bub')) {
+        if (!/https:\/\/example\.com\/abcdefghij/.test(bub.textContent)) continue;
+        const b = bub.getBoundingClientRect();
+        const doc = document.documentElement;
+        out.push({ width: Math.round(b.width), height: Math.round(b.height),
+          left: Math.round(b.left), right: Math.round(b.right),
+          docScrollW: doc.scrollWidth, docClientW: doc.clientWidth,
+          ws: getComputedStyle(bub).whiteSpace, ow: getComputedStyle(bub).overflowWrap });
+      }
+      return out;
+    });
+    assert.ok(urlBubs.length > 0, `[${label}] the long-URL bubble is rendered`);
+    for (const u of urlBubs) {
+      assert.ok(u.right <= vp.width + 1 && u.left >= -1, `[${label}] long URL bubble stays inside the view`);
+      assert.ok(u.width <= vp.width - 20, `[${label}] long URL cannot widen the bubble (${u.width})`);
+      assert.ok(u.height > 24, `[${label}] the long URL wrapped onto several lines (h=${u.height})`);
+      assert.equal(u.docScrollW, u.docClientW, `[${label}] the page still does not scroll sideways`);
+      assert.equal(u.ow, 'anywhere', `[${label}] overflow-wrap is set on the bubble`);
+    }
+
+    // timestamp + receipt stay attached and legible on every own bubble
+    const meta = await page.evaluate(() => [...document.querySelectorAll('#msg-flow .msg-ts')].map((ts) => {
+      const b = ts.getBoundingClientRect();
+      const r = ts.querySelector('.msg-receipt');
+      return { w: Math.round(b.width), h: Math.round(b.height),
+        inside: b.right <= document.documentElement.clientWidth + 1 && b.left >= -1,
+        receipt: r ? { status: r.getAttribute('data-status'), w: Math.round(r.getBoundingClientRect().width),
+          color: getComputedStyle(r).color } : null };
+    }));
+    assert.ok(meta.length > 0, `[${label}] timestamps are rendered`);
+    for (const m of meta) {
+      assert.ok(m.inside, `[${label}] timestamps stay inside the viewport`);
+      assert.ok(m.w > 0 && m.h > 0, `[${label}] timestamps are visible`);
     }
 
     // group: a visible, name-shaped label above every incoming bubble
@@ -181,6 +233,19 @@ const measure = (page) => page.evaluate(() => {
     const dmLabels = await page.evaluate(() => [...document.querySelectorAll('#msg-flow .msg-grp.theirs .msg-who')]
       .map((x) => getComputedStyle(x).display));
     assert.ok(dmLabels.every((disp) => disp === 'none'), `[${label}] 1:1 threads do not repeat the sender name`);
+    const dmUrl = await page.evaluate(() => {
+      const bub = [...document.querySelectorAll('#msg-flow .msg-bub')]
+        .find((b) => /abcdefghij/.test(b.textContent));
+      if (!bub) return null;
+      const b = bub.getBoundingClientRect();
+      return { width: Math.round(b.width), height: Math.round(b.height), right: Math.round(b.right),
+        docScrollW: document.documentElement.scrollWidth, docClientW: document.documentElement.clientWidth };
+    });
+    assert.ok(dmUrl, `[${label}] the 1:1 long-URL message is rendered`);
+    assert.ok(dmUrl.right <= vp.width + 1 && dmUrl.width <= vp.width - 20,
+      `[${label}] the 1:1 long URL stays inside its card`);
+    assert.ok(dmUrl.height > 24, `[${label}] the 1:1 long URL wraps`);
+    assert.equal(dmUrl.docScrollW, dmUrl.docClientW, `[${label}] 1:1 still no sideways scroll`);
 
     assert.deepEqual(clean(errors), [], `[${label}] no page errors`);
     await ctx.close();

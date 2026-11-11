@@ -97,19 +97,67 @@ const VISIBLE_SQL = (alias = 'm') =>
  * by conversation so the caller can push realtime removals.
  */
 async function purgeExpired(db, { limit = 500 } = {}) {
+  // `due` captures the body prefix BEFORE it is cleared — that string is what a
+  // message notification stored as its preview, and it must not outlive the
+  // message (see scrubNotificationPreviews below).
   const { rows } = await db.query(
-    `UPDATE messages
-        SET body = '', payload = NULL, payload_type = NULL, purged_at = now()
-      WHERE id IN (
-        SELECT id FROM messages
+    `WITH due AS (
+        SELECT id, conversation_id, left(body, 80) AS preview
+          FROM messages
          WHERE purged_at IS NULL AND expires_at IS NOT NULL AND expires_at <= now()
          ORDER BY expires_at
          LIMIT $1
-         FOR UPDATE SKIP LOCKED)
-      RETURNING id, conversation_id, sender_id`,
+         FOR UPDATE SKIP LOCKED
+     ), upd AS (
+        UPDATE messages m
+           SET body = '', payload = NULL, payload_type = NULL, purged_at = now()
+          FROM due
+         WHERE m.id = due.id
+         RETURNING m.id, m.conversation_id, m.sender_id
+     )
+     SELECT upd.id, upd.conversation_id, upd.sender_id, due.preview
+       FROM upd JOIN due ON due.id = upd.id`,
     [limit],
   );
+  if (rows.length) {
+    try { await scrubNotificationPreviews(db, rows); }
+    catch (err) { console.error('[disappear] notification scrub failed:', err.message); }
+  }
   return rows;
+}
+
+/**
+ * A message notification stores a short preview of the message body. Once the
+ * message is purged that text must not survive anywhere — including the bell
+ * and any cached notification list. New notifications carry `message_id`;
+ * older ones (sent before that field existed) are matched on the same thread
+ * plus the identical preview text, so only the affected rows lose the text.
+ * Rows are updated, never deleted, and nothing else in the payload changes.
+ */
+async function scrubNotificationPreviews(db, purged) {
+  const byConversation = new Map();
+  for (const row of purged) {
+    const key = String(row.conversation_id);
+    if (!byConversation.has(key)) byConversation.set(key, { ids: [], previews: [] });
+    const bucket = byConversation.get(key);
+    bucket.ids.push(String(row.id));
+    if (row.preview) bucket.previews.push(String(row.preview));
+  }
+  let touched = 0;
+  for (const [conversationId, { ids, previews }] of byConversation) {
+    const { rowCount } = await db.query(
+      `UPDATE notifications
+          SET payload = payload - 'preview'
+        WHERE type = 'message'
+          AND (payload->>'message_id' = ANY($2::text[])
+            OR (payload->>'message_id' IS NULL
+                AND payload->>'thread_id' = $1
+                AND payload->>'preview' = ANY($3::text[])))`,
+      [conversationId, ids, previews],
+    );
+    touched += rowCount || 0;
+  }
+  return touched;
 }
 
 /**
@@ -183,5 +231,5 @@ function startSweeper({ pool, onPurged, intervalMs = SWEEP_INTERVAL_MS, logger =
 module.exports = {
   MODES, DEFAULT_MODE, VISIBLE_SQL,
   normaliseMode, isValidMode, expiryFor, allRecipientsViewed, isExpired,
-  purgeExpired, expireFullyViewed, startSweeper,
+  purgeExpired, expireFullyViewed, scrubNotificationPreviews, startSweeper,
 };

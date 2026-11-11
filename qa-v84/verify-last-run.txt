@@ -1,17 +1,27 @@
-== Phase A: artarena_test on :3210 and :3000 ==
-servers up
+== Phase A1: room-regressions alone on :3000 (single process, artarena_test) ==
+      artarena_test rebuilt from schema.sql
+      server up
+PASS  room-regressions
+== Phase A2: app on :3210 and :3000, database artarena_test ==
+      servers up
 PASS  unit message-receipts.test.js (pass=7 fail=0)
 PASS  unit message-date-utils.test.js (pass=5 fail=0)
 PASS  unit disappearing.test.js (pass=6 fail=0)
 PASS  messages-core
 PASS  community-v84
-PASS  room-regressions
+PASS  v84-corrections
+PASS  cancel-restore
+PASS  lock-order
 PASS  schema-bootstrap
 PASS  community-v84-ui
 PASS  browser-regressions
 PASS  navigation-return
-== Phase B: art_arena on :3000 (premium) + 5432 proxy ==
-server up (art_arena)
+== Phase B: app on :3000, database art_arena (premium test mode) ==
+      art_arena rebuilt from schema.sql
+      server up (art_arena)
 PASS  chat-core
+      art_arena rebuilt from schema.sql
+      server up (art_arena)
 PASS  community-core
 == SUMMARY ==
+PASS count: 15

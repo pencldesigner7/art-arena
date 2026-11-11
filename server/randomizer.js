@@ -25,6 +25,7 @@ const { pool, HttpError, ah, requireAuth } = require('./lib');
 const rt = require('./realtime');
 const { roomByCode, roomPayload, canViewRoom, battleChallengePayload } = require('./rooms');
 const { lockChallengeCore } = require('./challenge'); // v35: single challenge core
+const { lockRoomThenBattle } = require('./lock-order'); // v84: canonical lock order
 
 const router = express.Router();
 router.use(requireAuth);
@@ -99,17 +100,27 @@ router.post('/battles/:id/lock-challenge', ah(async (req, res) => {
   let summary;
   try {
     await client.query('BEGIN');
-    const { rows } = await client.query(
-      `SELECT b.id, b.status, b.room_id, r.code, r.host_id, r.randomizer_config
-         FROM battles b
-         JOIN battle_rooms r ON r.id = b.room_id
-        WHERE b.id = $1
-        FOR UPDATE`,
-      [req.params.id]
-    );
-    const row = rows[0];
+    // v84 CORRECTION — CANONICAL LOCK ORDER.
+    // This statement used to be `... JOIN battle_rooms r ... FOR UPDATE` with a
+    // bare FOR UPDATE, which locks rows of BOTH tables in whatever order the
+    // plan visits them — an inversion hazard against cancellation, which locks
+    // room → battle. The room is now locked explicitly first, the battle
+    // second, and the pair is revalidated before any decision is taken.
+    const locked = await lockRoomThenBattle(client, req.params.id, {
+      battleCols: 'id, status, room_id',
+      roomCols: 'id, code, host_id, randomizer_config, status, deleted_at',
+    });
+    const row = locked.ok ? {
+      id: locked.battle.id,
+      status: locked.battle.status,
+      room_id: locked.battle.room_id,
+      code: locked.room.code,
+      host_id: locked.room.host_id,
+      randomizer_config: locked.room.randomizer_config,
+    } : null;
     if (!row) throw new HttpError(404, 'Battle not found.');
     code = row.code;
+    if (locked.room.deleted_at) throw new HttpError(404, 'Battle not found.');
     if (!row.host_id) throw new HttpError(400, 'This room is platform-hosted.');
     if (row.host_id !== req.user.id) throw new HttpError(403, 'Only the host can do that.');
     if (!['waiting', 'ready', 'locked'].includes(row.status))

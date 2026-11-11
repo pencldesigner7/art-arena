@@ -255,7 +255,7 @@ async function backfill3v3Room(roomId) {
             AND NOT EXISTS (SELECT 1 FROM room_participants p JOIN battle_rooms r ON r.id = p.room_id
               WHERE p.user_id = q.user_id AND p.state IN ('waiting','ready')
                 AND r.deleted_at IS NULL AND r.status IN ('lobby','starting','in_battle'))
-          ORDER BY q.queued_at, q.id FOR UPDATE`);
+          ORDER BY q.queued_at, q.id FOR UPDATE OF q`);
       const taken = new Set(seated.map((s) => s.seat));
       for (const c of candidates) {
         if (placed.length >= missing) break;

@@ -1,18 +1,18 @@
 #!/bin/bash
-# v84 verification matrix — one end-to-end pass, in order.
-# Expects the local fixture environment: Postgres on 127.0.0.1:5433 with the
-# databases artarena_test and art_arena, /tmp/run-server.sh / run-3000.sh /
-# run-3000b.sh helpers, Playwright under /tmp/pw/node_modules and Chromium under
-# ~/.cache/ms-playwright. Results are appended to /tmp/verify-results.txt.
-# Phase A: :3210 + :3000 both on artarena_test (premium test mode on :3000)
-# Phase B: :3000 on art_arena for chat-core / community-core
+# ============================================================================
+#  ART ARENA™ — v84 CORRECTION verification matrix (one end-to-end pass)
+# ============================================================================
+#  Postgres on 127.0.0.1:5433 with the disposable databases artarena_test and
+#  art_arena; /tmp/pgproxy.js forwards 5432→5433 for suites that hardcode 5432.
+#  Results are appended to /tmp/verify-results.txt.
+# ============================================================================
 set -u
 SRV=/home/user/art-arena/server
-export PATH=/home/user/.pgbin/usr/lib/postgresql/17/bin:$PATH
-export NODE_PATH=/tmp/pw/node_modules
+export PATH=/usr/lib/postgresql/17/bin:$PATH
+export NODE_PATH=/home/user/.pwtools/node_modules
 export PLAYWRIGHT_BROWSERS_PATH=/home/user/.cache/ms-playwright
-export LD_LIBRARY_PATH=/home/user/.browserlibs/usr/lib/x86_64-linux-gnu:/home/user/.browserlibs/usr/lib
 TESTDB=postgres://postgres@127.0.0.1:5433/artarena_test
+ARENADB=postgres://postgres@127.0.0.1:5433/art_arena
 RESULTS=/tmp/verify-results.txt
 : > "$RESULTS"
 
@@ -21,57 +21,96 @@ start_3210() { (setsid nohup bash /tmp/run-server.sh > /tmp/srv.log 2>&1 < /dev/
 start_3000_test() { (setsid nohup bash /tmp/run-3000b.sh > /tmp/srv3000.log 2>&1 < /dev/null &); }
 start_3000_arena() { (setsid nohup bash /tmp/run-3000.sh > /tmp/srv3000.log 2>&1 < /dev/null &); }
 wait_up() { for i in $(seq 1 40); do curl -s -m 2 "http://127.0.0.1:$1/api/health" | grep -q '"ok":true' && return 0; sleep 2; done; return 1; }
-
-record() { # name, exit code, log
-  if [ "$2" -eq 0 ]; then echo "PASS  $1" | tee -a "$RESULTS"; else echo "FAIL  $1  (see $3)" | tee -a "$RESULTS"; fi
+# Rebuild a DISPOSABLE local database from server/schema.sql. Every suite in
+# this matrix is meant to start from a known state: several of them (the
+# matchmaker in room-regressions, community-core's feed size) are sensitive to
+# rows left behind by an earlier run, which is test data, not product data.
+# NEVER point this at anything but a local throwaway database.
+reset_db() { # dbname
+  local db="$1"
+  kill_servers
+  dropdb -h 127.0.0.1 -p 5433 -U postgres --if-exists "$db" 2>/dev/null
+  createdb -h 127.0.0.1 -p 5433 -U postgres "$db"
+  psql -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5433 -U postgres -d "$db" -f "$SRV/schema.sql" \
+    >> /tmp/log-schema-rebuild.txt 2>&1 \
+    && echo "      $db rebuilt from schema.sql" | tee -a "$RESULTS"
+  psql -q -h 127.0.0.1 -p 5433 -U postgres \
+    -c "CREATE ROLE aa_admin LOGIN SUPERUSER PASSWORD 'aa-admin-pw'" >/dev/null 2>&1
 }
 
-run_unit() { # file
-  node --test "$SRV/tests/$1" > "/tmp/log-$1.txt" 2>&1
-  p=$(grep -E "^# pass" "/tmp/log-$1.txt" | awk '{print $3}')
-  f=$(grep -E "^# fail" "/tmp/log-$1.txt" | awk '{print $3}')
-  [ "${f:-1}" = "0" ] && { echo "PASS  unit $1 (pass=$p fail=0)" | tee -a "$RESULTS"; } || { echo "FAIL  unit $1 (pass=$p fail=$f)" | tee -a "$RESULTS"; }
+run() { # name, command...
+  local name="$1"; shift
+  if "$@" > "/tmp/log-$name.txt" 2>&1; then
+    echo "PASS  $name" | tee -a "$RESULTS"
+  else
+    echo "FAIL  $name   (see /tmp/log-$name.txt)" | tee -a "$RESULTS"
+    tail -5 "/tmp/log-$name.txt" | sed 's/^/        /' | tee -a "$RESULTS"
+  fi
+}
+run_unit() {
+  node --test "$SRV/tests/$1" > "/tmp/log-unit-$1.txt" 2>&1
+  local p f
+  p=$(grep -E "^# pass" "/tmp/log-unit-$1.txt" | awk '{print $3}')
+  f=$(grep -E "^# fail" "/tmp/log-unit-$1.txt" | awk '{print $3}')
+  if [ "${f:-1}" = "0" ]; then echo "PASS  unit $1 (pass=$p fail=0)" | tee -a "$RESULTS"
+  else echo "FAIL  unit $1 (pass=$p fail=$f)" | tee -a "$RESULTS"; fi
 }
 
-echo "== Phase A: artarena_test on :3210 and :3000 ==" | tee -a "$RESULTS"
-kill_servers; start_3210; start_3000_test
-wait_up 3210 && wait_up 3000 && echo "servers up" | tee -a "$RESULTS" || { echo "SERVERS DOWN" | tee -a "$RESULTS"; }
-
+echo "== Phase A1: room-regressions alone on :3000 (single process, artarena_test) ==" | tee -a "$RESULTS"
+# This suite drives the real matchmaker; a second app process on the same
+# database can pair a user from the wrong process, so it gets the database to
+# itself for its run.
+reset_db artarena_test
+start_3000_test
+wait_up 3000 && echo "      server up" | tee -a "$RESULTS" || echo "      SERVER DOWN" | tee -a "$RESULTS"
 cd "$SRV" || exit 1
+export DATABASE_URL="$TESTDB"
+run room-regressions node tests/room-regressions.js
+
+echo "== Phase A2: app on :3210 and :3000, database artarena_test ==" | tee -a "$RESULTS"
+start_3210
+wait_up 3210 && echo "      servers up" | tee -a "$RESULTS" || echo "      SERVERS DOWN" | tee -a "$RESULTS"
+
 run_unit message-receipts.test.js
 run_unit message-date-utils.test.js
 run_unit disappearing.test.js
 
-AA_MESSAGES_TEST_BASE_URL=http://127.0.0.1:3210 AA_MESSAGES_TEST_DATABASE_URL=$TESTDB \
-  node tests/messages-core.js > /tmp/log-messages-core.txt 2>&1; record "messages-core" $? /tmp/log-messages-core.txt
+export AA_MESSAGES_TEST_BASE_URL=http://127.0.0.1:3210
+export AA_MESSAGES_TEST_DATABASE_URL="$TESTDB"
+export DATABASE_URL="$TESTDB"
 
-AA_MESSAGES_TEST_BASE_URL=http://127.0.0.1:3210 AA_MESSAGES_TEST_DATABASE_URL=$TESTDB \
-  node tests/community-v84.js > /tmp/log-community-v84.txt 2>&1; record "community-v84" $? /tmp/log-community-v84.txt
+run messages-core node tests/messages-core.js
+run community-v84 node tests/community-v84.js
+run v84-corrections node tests/v84-corrections.js
+run cancel-restore node tests/cancel-restore.js
+run lock-order node tests/lock-order.js
 
-DATABASE_URL=$TESTDB node tests/room-regressions.js > /tmp/log-room-regressions.txt 2>&1; record "room-regressions" $? /tmp/log-room-regressions.txt
+TEST_PG_ADMIN_URL=postgresql://postgres@127.0.0.1:5433/postgres TEST_BOOT_PORT=3121 \
+  run schema-bootstrap node tests/schema-bootstrap.js
 
-node tests/schema-bootstrap.js > /tmp/log-schema-bootstrap.txt 2>&1; record "schema-bootstrap" $? /tmp/log-schema-bootstrap.txt
+export AA_PW_PATH=/home/user/.pwtools/node_modules/playwright-core
+export AA_CHROME=/usr/bin/chromium
+run community-v84-ui node tests/community-v84-ui.js
+run browser-regressions node tests/browser-regressions.js
+run navigation-return node tests/navigation-return.js
 
-AA_MESSAGES_TEST_BASE_URL=http://127.0.0.1:3210 AA_MESSAGES_TEST_DATABASE_URL=$TESTDB \
-  AA_PW_PATH=/tmp/pw/node_modules/playwright-core \
-  AA_CHROME=/home/user/.cache/ms-playwright/chromium-1148/chrome-linux/chrome \
-  node tests/community-v84-ui.js > /tmp/log-community-v84-ui.txt 2>&1; record "community-v84-ui" $? /tmp/log-community-v84-ui.txt
+echo "== Phase B: app on :3000, database art_arena (premium test mode) ==" | tee -a "$RESULTS"
+# chat-core and community-core read/write art_arena and each assume a clean
+# dataset (community-core asserts the exact size of its own feed), so that
+# disposable database is rebuilt from schema.sql before EACH of them.
+# Local-only: art_arena here is the sandbox copy, never a production database.
+reset_arena() {
+  reset_db art_arena
+  start_3000_arena
+  wait_up 3000 && echo "      server up (art_arena)" | tee -a "$RESULTS" || echo "      SERVER DOWN (art_arena)" | tee -a "$RESULTS"
+}
+reset_arena
+unset NODE_PATH AA_MESSAGES_TEST_BASE_URL AA_MESSAGES_TEST_DATABASE_URL DATABASE_URL
+run chat-core node tests/chat-core.js
 
-node tests/browser-regressions.js > /tmp/log-browser-regressions.txt 2>&1; record "browser-regressions" $? /tmp/log-browser-regressions.txt
-
-node tests/navigation-return.js > /tmp/log-navigation-return.txt 2>&1; record "navigation-return" $? /tmp/log-navigation-return.txt
-
-echo "== Phase B: art_arena on :3000 (premium) + 5432 proxy ==" | tee -a "$RESULTS"
-node /tmp/pgproxy.js > /tmp/pgproxy.log 2>&1 &
-sleep 1
-kill_servers; start_3000_arena
-wait_up 3000 && echo "server up (art_arena)" | tee -a "$RESULTS" || echo "SERVER DOWN (art_arena)" | tee -a "$RESULTS"
-
-unset NODE_PATH
-node tests/chat-core.js > /tmp/log-chat-core.txt 2>&1; record "chat-core" $? /tmp/log-chat-core.txt
-
-DATABASE_URL=postgres://postgres@127.0.0.1:5433/art_arena \
-  node tests/community-core.js > /tmp/log-community-core.txt 2>&1; record "community-core" $? /tmp/log-community-core.txt
+reset_arena
+DATABASE_URL="$ARENADB" run community-core node tests/community-core.js
 
 echo "== SUMMARY ==" | tee -a "$RESULTS"
-cat "$RESULTS"
+grep -c "^PASS" "$RESULTS" | sed 's/^/PASS count: /' | tee -a "$RESULTS"
+grep -E "^FAIL" "$RESULTS" | tee -a "$RESULTS" || echo "no failures" | tee -a "$RESULTS"
