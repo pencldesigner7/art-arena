@@ -51,6 +51,9 @@ const pool = new Pool(
       }
 );
 
+const { createDbFacade } = require('./db-facade');
+const db = createDbFacade({ pool });
+
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 class HttpError extends Error {
@@ -96,7 +99,7 @@ function sessionTokenFromRequest(req) {
 async function sessionUser(req) {
   const raw = sessionTokenFromRequest(req);
   if (!raw) return null;
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id AS session_id,
             u.id, u.username, u.email, u.display_name, u.account_status,
             u.two_factor_enabled, u.last_login_at, u.email_verified_at,
@@ -198,7 +201,7 @@ function sanitizeThemeCustom(themeKey, custom) {
 }
 
 async function premiumOf(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT plan, source, started_at FROM premium_subscriptions
       WHERE user_id = $1 AND status = 'active'
         AND (ended_at IS NULL OR ended_at > now())
@@ -265,7 +268,7 @@ function avatarUrlOf(key, updatedAt) {
 }
 
 async function fullUser(u) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT p.bio, p.country_code, p.drawing_app_key, p.is_discoverable,
             p.avatar_storage_key, p.updated_at,
             da.display_name AS drawing_app_name,
@@ -342,6 +345,7 @@ function cookieOpts() {
 
 module.exports = {
   pool,
+  db,
   DEV,
   PRODUCTION,
   DEV_MAILBOX,

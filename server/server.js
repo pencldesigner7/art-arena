@@ -36,7 +36,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { sendEmail, resolveProvider, outboxRead, TTL_HOURS } = require('./mail');
 const {
-  pool, DEV, PRODUCTION, DEV_MAILBOX, SESSION_TTL_DAYS, COOKIE_NAME,
+  db, DEV, PRODUCTION, DEV_MAILBOX, SESSION_TTL_DAYS, COOKIE_NAME,
   sha256, HttpError, ah, parseCookies, maskToken,
   sessionTokenFromRequest, requireAuth,
   authUserPayload, fullUser, avatarUrlOf, cookieOpts,
@@ -108,9 +108,41 @@ const ACCOUNT_STATUS_MSG = {
 // ---------------------------------------------------------------------------
 // v45: post-migration schema check result (read by /api/health).
 let schemaState = null; // null = not checked yet; [] = all good
+let migrationFailureState = null; // null = migrations not checked yet; [] = all passed
+let startupHttpServer = null; // retained so partial startup can close its listener
 
 const app = express();
 app.disable('x-powered-by');
+
+// Every HTTP request owns a DB scope until its response finishes or closes.
+// This includes raw webhooks, parsers, static assets and error handling.
+app.use((req, res, next) => {
+  let settled = false;
+  let resolveResponse;
+  const responseDone = new Promise(resolve => {
+    resolveResponse = resolve;
+  });
+  const finishResponse = () => {
+    if (settled) return;
+    settled = true;
+    resolveResponse();
+  };
+
+  res.once('finish', finishResponse);
+  res.once('close', finishResponse);
+  if (res.writableEnded || res.destroyed) finishResponse();
+
+  db.runInScope(async () => {
+    next();
+    await responseDone;
+  }).catch(error => {
+    if (res.headersSent || res.destroyed) {
+      if (!res.destroyed) res.destroy(error);
+      return;
+    }
+    next(error);
+  });
+});
 // v62: Twitch EventSub webhook — MUST see the RAW request body (Twitch signs
 // message-id + timestamp + raw body with HMAC-SHA256). express.raw runs here,
 // before express.json, so this one route gets a Buffer while everything else
@@ -153,7 +185,7 @@ app.use((req, res, next) => {
 
 // ----------------------------- health --------------------------------------
 app.get('/api/health', ah(async (req, res) => {
-  const { rows } = await pool.query('SELECT 1');
+  const { rows } = await db.query('SELECT 1');
   res.json({
     ok: true,
     db: rows.length ? 'up' : 'down',
@@ -163,7 +195,15 @@ app.get('/api/health', ah(async (req, res) => {
     // v45: schema migration state — 'ok', or the missing objects by name.
     // (Surfaced so a permissions-blocked migration on a managed DB is
     // visible in Render logs/dashboards instead of surfacing as 500s.)
-    schema: Array.isArray(schemaState) ? (schemaState.length ? 'incomplete: ' + schemaState.join(', ') : 'ok') : 'unchecked',
+    schema: Array.isArray(schemaState)
+      ? (schemaState.length
+          ? 'incomplete: ' + schemaState.join(', ')
+          : (Array.isArray(migrationFailureState) && migrationFailureState.length
+              ? 'incomplete: migration steps failed'
+              : 'ok'))
+      : 'unchecked',
+    schema_missing: Array.isArray(schemaState) ? schemaState : [],
+    migration_failures: Array.isArray(migrationFailureState) ? migrationFailureState : [],
   });
 }));
 
@@ -201,7 +241,7 @@ app.post('/api/auth/register', ah(async (req, res) => {
   const uemail = email.trim().toLowerCase();
   const hash = await bcrypt.hash(password, BCRYPT_ROUNDS);
 
-  const client = await pool.connect();
+  const client = await db.connect();
   let verifyToken;
   let user;
   try {
@@ -248,7 +288,7 @@ app.post('/api/auth/register', ah(async (req, res) => {
     if (e && e.code === '23505') throw new HttpError(409, 'That username or email is already taken.');
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 
   await sendEmail({ email: uemail }, 'Verify your Art Arena email', verifyToken, 'verification');
@@ -265,7 +305,7 @@ app.post('/api/auth/verify-email', ah(async (req, res) => {
   if (!token || typeof token !== 'string' || !token.trim())
     throw new HttpError(400, 'A verification code is required.');
 
-  const t = await pool.query(
+  const t = await db.query(
     `SELECT id, user_id FROM auth_tokens
       WHERE token_hash = $1
         AND purpose = 'email_verification'
@@ -275,7 +315,7 @@ app.post('/api/auth/verify-email', ah(async (req, res) => {
   );
   if (!t.rows[0]) throw new HttpError(400, 'Invalid or expired verification code.');
 
-  const u = await pool.query(
+  const u = await db.query(
     `UPDATE users SET email_verified_at = now()
       WHERE id = $1 AND email_verified_at IS NULL
       RETURNING id, username, email, display_name, account_status,
@@ -285,7 +325,7 @@ app.post('/api/auth/verify-email', ah(async (req, res) => {
   );
   if (!u.rows[0]) throw new HttpError(400, 'Invalid or expired verification code.');
 
-  await pool.query(`UPDATE auth_tokens SET used_at = now() WHERE id = $1`, [t.rows[0].id]);
+  await db.query(`UPDATE auth_tokens SET used_at = now() WHERE id = $1`, [t.rows[0].id]);
   res.json({ ok: true, message: 'Email verified. Welcome to the Arena.', user: authUserPayload(u.rows[0]) });
 }));
 
@@ -294,12 +334,12 @@ app.post('/api/auth/resend-verification', requireAuth, ah(async (req, res) => {
   if (req.user.email_verified_at) throw new HttpError(400, 'Email is already verified.');
 
   const token = newToken();
-  await pool.query(
+  await db.query(
     `UPDATE auth_tokens SET used_at = now()
       WHERE user_id = $1 AND purpose = 'email_verification' AND used_at IS NULL`,
     [req.user.id]
   );
-  await pool.query(
+  await db.query(
     `INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at)
      VALUES ($1, 'email_verification', $2, now() + ($3 || ' hours')::interval)`,
      [req.user.id, sha256(token), TTL_HOURS.verification]
@@ -318,7 +358,7 @@ app.post('/api/auth/login', ah(async (req, res) => {
   if (!login || typeof login !== 'string' || !password || typeof password !== 'string')
     throw new HttpError(400, 'Enter your email (or username) and password.');
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT id, username, email, password_hash, display_name, account_status,
             two_factor_enabled, last_login_at, email_verified_at,
             created_at AS joined_at
@@ -342,13 +382,13 @@ app.post('/api/auth/login', ah(async (req, res) => {
 
   const token = newToken();
   const ua = (req.get('user-agent') || '').slice(0, 255) || null;
-  await pool.query(
+  await db.query(
     `INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at)
      VALUES ($1, $2, $3, $4::inet, now() + ($5 || ' days')::interval)`,
     [user.id, sha256(token), ua, req.ip || null, SESSION_TTL_DAYS]
   );
   const loginAt = new Date().toISOString();
-  await pool.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
+  await db.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
 
   res.cookie(COOKIE_NAME, token, cookieOpts());
   const out = await fullUser({ ...user, last_login_at: loginAt });
@@ -360,7 +400,7 @@ app.post('/api/auth/login', ah(async (req, res) => {
 app.post('/api/auth/logout', ah(async (req, res) => {
   const raw = sessionTokenFromRequest(req);
   if (raw) {
-    await pool.query(
+    await db.query(
       `UPDATE sessions SET revoked_at = now()
         WHERE token_hash = $1 AND revoked_at IS NULL`,
       [sha256(raw)]
@@ -383,16 +423,16 @@ app.post('/api/auth/forgot-password', ah(async (req, res) => {
   const { email } = req.body || {};
   if (!email || typeof email !== 'string' || !EMAIL_RE.test(email.trim())) return res.json(generic);
 
-  const { rows } = await pool.query(`SELECT id FROM users WHERE email = $1`, [email.trim().toLowerCase()]);
+  const { rows } = await db.query(`SELECT id FROM users WHERE email = $1`, [email.trim().toLowerCase()]);
   if (!rows[0]) return res.json(generic);
 
   const token = newToken();
-  await pool.query(
+  await db.query(
     `UPDATE auth_tokens SET used_at = now()
       WHERE user_id = $1 AND purpose = 'password_reset' AND used_at IS NULL`,
     [rows[0].id]
   );
-  await pool.query(
+  await db.query(
     `INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at)
      VALUES ($1, 'password_reset', $2, now() + ($3 || ' hours')::interval)`,
     [rows[0].id, sha256(token), TTL_HOURS.reset]
@@ -410,7 +450,7 @@ app.post('/api/auth/reset-password', ah(async (req, res) => {
   if (!validPassword(password))
     throw new HttpError(400, 'New password must be 8-128 characters.');
 
-  const t = await pool.query(
+  const t = await db.query(
     `SELECT id, user_id FROM auth_tokens
       WHERE token_hash = $1
         AND purpose = 'password_reset'
@@ -421,10 +461,10 @@ app.post('/api/auth/reset-password', ah(async (req, res) => {
   if (!t.rows[0]) throw new HttpError(400, 'Invalid or expired reset code.');
 
   const hash = await bcrypt.hash(password, BCRYPT_ROUNDS);
-  await pool.query(`UPDATE auth_tokens SET used_at = now() WHERE id = $1`, [t.rows[0].id]);
-  await pool.query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [hash, t.rows[0].user_id]);
+  await db.query(`UPDATE auth_tokens SET used_at = now() WHERE id = $1`, [t.rows[0].id]);
+  await db.query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [hash, t.rows[0].user_id]);
   // Every session for this account is revoked — old devices signed out.
-  await pool.query(
+  await db.query(
     `UPDATE sessions SET revoked_at = now()
       WHERE user_id = $1 AND revoked_at IS NULL`,
     [t.rows[0].user_id]
@@ -447,7 +487,7 @@ app.use('/api/auth/discord', discordAuth.router);
 //   anything else → "coming_soon" — shown, but never selectable
 // Adding a new drawing app later = one row in drawing_apps; no UI change.
 app.get('/api/drawing-apps', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT app_key, display_name, integration_level
        FROM drawing_apps WHERE is_active ORDER BY display_name`
   );
@@ -515,7 +555,7 @@ app.put('/api/account/profile', requireAuth, ah(async (req, res) => {
   if ('drawing_app_key' in b) {
     const v = b.drawing_app_key == null || b.drawing_app_key === '' ? null : String(b.drawing_app_key); // v38: '— none —' option = null, not a 400
     if (v !== null) {
-      const { rows } = await pool.query(
+      const { rows } = await db.query(
         `SELECT 1 FROM drawing_apps WHERE app_key = $1 AND is_active`, [v]
       );
       if (!rows[0]) throw new HttpError(400, 'Unknown drawing app.');
@@ -527,7 +567,7 @@ app.put('/api/account/profile', requireAuth, ah(async (req, res) => {
     profileCols.push(['is_discoverable', b.is_discoverable]);
   }
 
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     if (userCols.length) {
@@ -547,10 +587,10 @@ app.put('/api/account/profile', requireAuth, ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 
-  const u = await pool.query(
+  const u = await db.query(
     `SELECT id, username, email, display_name, account_status, two_factor_enabled,
             last_login_at, email_verified_at, created_at AS joined_at
        FROM users WHERE id = $1`,
@@ -581,14 +621,14 @@ app.get('/avatars/:key', ah(async (req, res) => {
   const ext = key.split('.').pop().toLowerCase();
   res.set('Cache-Control', 'public, max-age=31536000, immutable'); // keys are immutable (epoch-versioned)
   const file = path.join(AVATARS_DIR, key);
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT user_id, avatar_data FROM user_profiles WHERE avatar_storage_key = $1`, [key]);
   if (rows[0] && rows[0].avatar_data) {
     res.type(AVATAR_MIME[ext] || 'application/octet-stream');
     return res.send(rows[0].avatar_data);
   }
   if (fs.existsSync(file)) { // legacy (pre-v61) picture still on disk → serve + back-fill the DB
-    if (rows[0]) { try { await pool.query(`UPDATE user_profiles SET avatar_data = $1 WHERE user_id = $2 AND avatar_storage_key = $3`, [fs.readFileSync(file), rows[0].user_id, key]); } catch (_) {} }
+    if (rows[0]) { try { await db.query(`UPDATE user_profiles SET avatar_data = $1 WHERE user_id = $2 AND avatar_storage_key = $3`, [fs.readFileSync(file), rows[0].user_id, key]); } catch (_) {} }
     return res.sendFile(file);
   }
   throw new HttpError(404, 'Not found.');
@@ -624,20 +664,20 @@ app.post('/api/account/avatar', requireAuth, avatarUpload.single('image'), ah(as
   const tmp = path.join(AVATARS_DIR, key + '.tmp');
   fs.writeFileSync(tmp, f.buffer);
   fs.renameSync(tmp, path.join(AVATARS_DIR, key)); // atomic
-  const prev = await pool.query('SELECT avatar_storage_key FROM user_profiles WHERE user_id = $1', [req.user.id]);
+  const prev = await db.query('SELECT avatar_storage_key FROM user_profiles WHERE user_id = $1', [req.user.id]);
   const oldKey = prev.rows[0] && prev.rows[0].avatar_storage_key;
   if (oldKey && oldKey !== key) { try { fs.unlinkSync(path.join(AVATARS_DIR, oldKey)); } catch (_) {} }
   // v61: the DB holds the bytes (durable across redeploys); disk = cache.
-  await pool.query('UPDATE user_profiles SET avatar_storage_key = $1, avatar_data = $2, updated_at = now() WHERE user_id = $3', [key, f.buffer, req.user.id]);
+  await db.query('UPDATE user_profiles SET avatar_storage_key = $1, avatar_data = $2, updated_at = now() WHERE user_id = $3', [key, f.buffer, req.user.id]);
   res.json({ avatar_url: avatarUrlOf(key) }); // identical to what fullUser() derives
 }));
 
 app.delete('/api/account/avatar', requireAuth, ah(async (req, res) => {
-  const prev = await pool.query('SELECT avatar_storage_key FROM user_profiles WHERE user_id = $1', [req.user.id]);
+  const prev = await db.query('SELECT avatar_storage_key FROM user_profiles WHERE user_id = $1', [req.user.id]);
   const oldKey = prev.rows[0] && prev.rows[0].avatar_storage_key;
   if (oldKey) {
     try { fs.unlinkSync(path.join(AVATARS_DIR, oldKey)); } catch (_) {}
-    await pool.query('UPDATE user_profiles SET avatar_storage_key = NULL, avatar_data = NULL, updated_at = now() WHERE user_id = $1', [req.user.id]);
+    await db.query('UPDATE user_profiles SET avatar_storage_key = NULL, avatar_data = NULL, updated_at = now() WHERE user_id = $1', [req.user.id]);
   }
   res.json({ avatar_url: null });
 }));
@@ -647,7 +687,7 @@ app.delete('/api/account/avatar', requireAuth, ah(async (req, res) => {
 // "Saved Artworks" lists. Both are honest empty states until battles exist
 // (the Phase 7 engine will populate them).
 app.get('/api/account/battles', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.id, b.status, b.competition_type, b.time_limit_seconds, b.start_time, b.created_at,
             bp.outcome, bp.final_position,
             r.code AS room_code, r.name AS room_name
@@ -663,7 +703,7 @@ app.get('/api/account/battles', requireAuth, ah(async (req, res) => {
 }));
 
 app.get('/api/account/artworks', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.mime_type, s.file_size_bytes, s.status, s.submitted_at, s.storage_key,
             r.code AS room_code, r.name AS room_name
        FROM submissions s
@@ -694,9 +734,37 @@ app.get('/api/account/artworks', requireAuth, ah(async (req, res) => {
 // ---------------------------------------------------------------------------
 const rtHub = require('./realtime');
 async function sweepExpiredNotifications() {
-  await pool.query(`DELETE FROM notifications WHERE created_at < now() - interval '24 hours'`);
+  await db.query(`DELETE FROM notifications WHERE created_at < now() - interval '24 hours'`);
 }
-setInterval(() => { sweepExpiredNotifications().catch(() => {}); }, 5 * 60 * 1000).unref();
+
+let notificationSweepTimer = null;
+let notificationSweepTask = null;
+
+function launchNotificationSweep() {
+  if (notificationSweepTask) return;
+
+  const task = db.runInScope(() => db.registerChildTask(sweepExpiredNotifications));
+  notificationSweepTask = task;
+
+  task.catch(error => {
+    console.error('[notifications] expiry sweep failed:', error);
+  }).finally(() => {
+    if (notificationSweepTask === task) notificationSweepTask = null;
+  });
+}
+
+function startNotificationSweep() {
+  if (notificationSweepTimer) return;
+
+  notificationSweepTimer = setInterval(launchNotificationSweep, 5 * 60 * 1000);
+  notificationSweepTimer.unref();
+}
+
+function stopNotificationSweep() {
+  if (notificationSweepTimer) clearInterval(notificationSweepTimer);
+  notificationSweepTimer = null;
+  return notificationSweepTask || Promise.resolve();
+}
 
 // v52: notifyUser moved to ./notify — the ONE notifier shared by the friends
 // backend (here) and the room/rematch backend (rooms.js). One notification
@@ -705,7 +773,7 @@ const { notifyUser } = require('./notify');
 
 app.get('/api/notifications', requireAuth, ah(async (req, res) => {
   await sweepExpiredNotifications();
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT id, type, payload, read_at, created_at
        FROM notifications
       WHERE user_id = $1 AND created_at >= now() - interval '24 hours'
@@ -713,7 +781,7 @@ app.get('/api/notifications', requireAuth, ah(async (req, res) => {
       LIMIT 100`,
     [req.user.id]
   );
-  const { rows: unread } = await pool.query(
+  const { rows: unread } = await db.query(
     `SELECT count(*)::int AS n FROM notifications WHERE user_id = $1 AND read_at IS NULL`,
     [req.user.id]
   );
@@ -723,17 +791,17 @@ app.get('/api/notifications', requireAuth, ah(async (req, res) => {
 app.post('/api/notifications/read', requireAuth, ah(async (req, res) => {
   const id = (req.body || {}).id || null;
   if (id) {
-    await pool.query(
+    await db.query(
       `UPDATE notifications SET read_at = now() WHERE user_id = $1 AND id = $2 AND read_at IS NULL`,
       [req.user.id, id]
     );
   } else {
-    await pool.query(
+    await db.query(
       `UPDATE notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL`,
       [req.user.id]
     );
   }
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT count(*)::int AS n FROM notifications WHERE user_id = $1 AND read_at IS NULL`,
     [req.user.id]
   );
@@ -741,7 +809,7 @@ app.post('/api/notifications/read', requireAuth, ah(async (req, res) => {
 }));
 
 app.get('/api/notifications/unread', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT count(*)::int AS n FROM notifications WHERE user_id = $1 AND read_at IS NULL`,
     [req.user.id]
   );
@@ -772,7 +840,7 @@ app.post('/api/premium/test-activate', requireAuth, ah(async (req, res) => {
   // only an account that was NOT premium becomes premium. Re-activations of
   // an already-active entitlement notify nobody (and logins never do).
   const wasActive = (await premiumOf(req.user.id)).active;
-  const c = await pool.connect();
+  const c = await db.connect();
   try {
     await c.query('BEGIN');
     await c.query(
@@ -786,7 +854,7 @@ app.post('/api/premium/test-activate', requireAuth, ah(async (req, res) => {
     // COALESCE(ui_theme,'flame') force-applied Flame to every new Premium
     // member who had simply never picked a theme.
     await c.query('COMMIT');
-  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
+  } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { await c.release(); }
   if (!wasActive) {
     await notifyUser(req.user.id, 'premium_activated', { plan: 'premium', source: 'test' });
   }
@@ -794,15 +862,15 @@ app.post('/api/premium/test-activate', requireAuth, ah(async (req, res) => {
 }));
 app.post('/api/premium/test-revoke', requireAuth, ah(async (req, res) => {
   if (!PREMIUM_TEST_MODE) throw new HttpError(403, 'Test revocation is disabled on this deployment.');
-  await pool.query(
+  await db.query(
     `UPDATE premium_subscriptions SET status = 'revoked', ended_at = now(), updated_at = now()
       WHERE user_id = $1 AND status = 'active'`, [req.user.id]);
   // Safe fallback: a revoked account can never keep a Premium-only theme.
-  await pool.query(`UPDATE users SET ui_theme = NULL WHERE id = $1`, [req.user.id]);
+  await db.query(`UPDATE users SET ui_theme = NULL WHERE id = $1`, [req.user.id]);
   res.json({ ...(await premiumOf(req.user.id)), test_mode: PREMIUM_TEST_MODE });
 }));
 app.get('/api/premium/themes', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query('SELECT ui_theme, ui_theme_custom FROM users WHERE id = $1', [req.user.id]);
+  const { rows } = await db.query('SELECT ui_theme, ui_theme_custom FROM users WHERE id = $1', [req.user.id]);
   const ui_theme = await sanitizeTheme(req.user.id, rows[0] ? rows[0].ui_theme : null);
   res.json({
     themes: themeCatalog(),
@@ -827,7 +895,7 @@ app.put('/api/premium/theme', requireAuth, ah(async (req, res) => {
   //   body.custom = {…}  → validate + save for THIS theme
   //   body.custom = null → RESET THIS THEME's saved colours (only)
   //   body.custom absent → keep whatever is already saved for this theme
-  const { rows } = await pool.query('SELECT ui_theme, ui_theme_custom FROM users WHERE id = $1', [req.user.id]);
+  const { rows } = await db.query('SELECT ui_theme, ui_theme_custom FROM users WHERE id = $1', [req.user.id]);
   const map = themeCustomMap(rows[0]);
   const body = req.body || {};
   if (key !== 'default' && Object.prototype.hasOwnProperty.call(body, 'custom')) {
@@ -839,7 +907,7 @@ app.put('/api/premium/theme', requireAuth, ah(async (req, res) => {
   }
   const nextTheme = key === 'default' ? null : key;
   const nextMap = Object.keys(map).length ? map : null;
-  await pool.query('UPDATE users SET ui_theme = $1, ui_theme_custom = $2 WHERE id = $3',
+  await db.query('UPDATE users SET ui_theme = $1, ui_theme_custom = $2 WHERE id = $3',
     [nextTheme, nextMap ? JSON.stringify(nextMap) : null, req.user.id]);
   res.json({
     ok: true,
@@ -852,7 +920,7 @@ app.put('/api/premium/theme', requireAuth, ah(async (req, res) => {
 app.get('/api/users/:id/profile', requireAuth, ah(async (req, res) => {
   const id = String(req.params.id || '');
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(400, 'Invalid user id.');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, u.created_at AS joined_at,
             u.ui_theme, u.ui_theme_custom,
             p.bio, p.avatar_storage_key, p.updated_at AS profile_updated_at,
@@ -898,7 +966,7 @@ app.get('/api/users/:id/profile', requireAuth, ah(async (req, res) => {
 // ---------------------------------------------------------------------------
 const FRIEND_TYPES = ['friend_request', 'friend_accepted'];
 async function areFriends(a, b) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM friendships
       WHERE (user_a = LEAST($1::uuid,$2::uuid) AND user_b = GREATEST($1::uuid,$2::uuid))`,
     [a, b]
@@ -911,7 +979,7 @@ async function areFriends(a, b) {
 // `handled` so the panel renders the outcome instead of dead buttons that
 // would 409. Same pattern as rematch_request (rooms.js).
 async function markFriendRequestHandled(requestId, outcome) {
-  await pool.query(
+  await db.query(
     `UPDATE notifications
         SET payload = payload || jsonb_build_object('handled', $2::text)
       WHERE type = 'friend_request' AND payload->>'request_id' = $1 AND payload->>'handled' IS NULL`,
@@ -921,32 +989,32 @@ async function markFriendRequestHandled(requestId, outcome) {
 app.post('/api/friends/request', requireAuth, ah(async (req, res) => {
   const target = String((req.body || {}).user_id || '');
   if (!target || target === req.user.id) throw new HttpError(400, 'You cannot friend yourself.');
-  const { rows: tgt } = await pool.query(
+  const { rows: tgt } = await db.query(
     `SELECT id, username, display_name FROM users WHERE id = $1 AND account_status = 'active'`, [target]
   );
   if (!tgt[0]) throw new HttpError(404, 'That artist does not exist.');
   if (await areFriends(req.user.id, target))
     throw new HttpError(409, 'You are already friends with ' + (tgt[0].display_name || tgt[0].username) + '.');
-  const { rows: out } = await pool.query(
+  const { rows: out } = await db.query(
     `SELECT 1 FROM friend_requests
       WHERE from_user = $1 AND to_user = $2 AND status = 'pending'`, [req.user.id, target]
   );
   if (out[0]) throw new HttpError(409, 'You already have a pending friend request to this artist.');
-  const { rows: inc } = await pool.query(
+  const { rows: inc } = await db.query(
     `SELECT id FROM friend_requests
       WHERE from_user = $1 AND to_user = $2 AND status = 'pending'`, [target, req.user.id]
   );
   if (inc[0]) { // they asked US first — accept their request instead of a second one
-    await pool.query(`UPDATE friend_requests SET status='accepted', responded_at=now() WHERE id=$1`, [inc[0].id]);
+    await db.query(`UPDATE friend_requests SET status='accepted', responded_at=now() WHERE id=$1`, [inc[0].id]);
     await markFriendRequestHandled(inc[0].id, 'accepted');
-    await pool.query(
+    await db.query(
       `INSERT INTO friendships (user_a, user_b) VALUES (LEAST($1::uuid,$2::uuid), GREATEST($1::uuid,$2::uuid))`,
       [req.user.id, target]
     );
     await notifyUser(target, 'friend_accepted', { username: req.user.username, display_name: req.user.display_name });
     return res.json({ status: 'friends' });
   }
-  const { rows: reqs } = await pool.query(
+  const { rows: reqs } = await db.query(
     `INSERT INTO friend_requests (from_user, to_user) VALUES ($1, $2) RETURNING id`,
     [req.user.id, target]
   );
@@ -957,15 +1025,15 @@ app.post('/api/friends/request', requireAuth, ah(async (req, res) => {
 }));
 app.get('/api/friends', requireAuth, ah(async (req, res) => {
   const [friends, incoming, outgoing] = await Promise.all([
-    pool.query(
+    db.query(
       `SELECT u.id, u.username, u.display_name, f.created_at AS since
          FROM friendships f JOIN users u ON u.id = CASE WHEN f.user_a = $1 THEN f.user_b ELSE f.user_a END
         WHERE $1 IN (f.user_a, f.user_b) ORDER BY u.display_name`, [req.user.id]),
-    pool.query(
+    db.query(
       `SELECT r.id, u.id AS user_id, u.username, u.display_name, r.created_at
          FROM friend_requests r JOIN users u ON u.id = r.from_user
         WHERE r.to_user = $1 AND r.status = 'pending' ORDER BY r.created_at DESC`, [req.user.id]),
-    pool.query(
+    db.query(
       `SELECT r.id, u.id AS user_id, u.username, u.display_name, r.created_at
          FROM friend_requests r JOIN users u ON u.id = r.to_user
         WHERE r.from_user = $1 AND r.status = 'pending' ORDER BY r.created_at DESC`, [req.user.id]),
@@ -973,23 +1041,23 @@ app.get('/api/friends', requireAuth, ah(async (req, res) => {
   res.json({ friends: friends.rows, incoming: incoming.rows, outgoing: outgoing.rows });
 }));
 app.post('/api/friends/requests/:id/accept', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE friend_requests SET status = 'accepted', responded_at = now()
       WHERE id = $1 AND to_user = $2 AND status = 'pending' RETURNING from_user`,
     [String(req.params.id), req.user.id]
   );
   if (!rows[0]) throw new HttpError(409, 'That friend request is no longer pending.');
   await markFriendRequestHandled(req.params.id, 'accepted');
-  await pool.query(
+  await db.query(
     `INSERT INTO friendships (user_a, user_b) VALUES (LEAST($1::uuid,$2::uuid), GREATEST($1::uuid,$2::uuid))`,
     [req.user.id, rows[0].from_user]
   );
-  const sender = (await pool.query('SELECT username, display_name FROM users WHERE id = $1', [rows[0].from_user])).rows[0];
+  const sender = (await db.query('SELECT username, display_name FROM users WHERE id = $1', [rows[0].from_user])).rows[0];
   await notifyUser(rows[0].from_user, 'friend_accepted', { username: req.user.username, display_name: req.user.display_name });
   res.json({ ok: true, friend: sender });
 }));
 app.post('/api/friends/requests/:id/decline', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE friend_requests SET status = 'declined', responded_at = now()
       WHERE id = $1 AND to_user = $2 AND status = 'pending' RETURNING id, from_user`,
     [String(req.params.id), req.user.id]
@@ -1009,13 +1077,13 @@ app.delete('/api/friends/:userId', requireAuth, ah(async (req, res) => {
   // so deleting it removes the friendship from BOTH lists at once. Pending
   // requests between the pair are closed too (in either direction), and BOTH
   // users get a realtime push — open Friends pages refresh live.
-  const { rows: fw } = await pool.query(
+  const { rows: fw } = await db.query(
     `DELETE FROM friendships
       WHERE user_a = LEAST($1::uuid, $2::uuid) AND user_b = GREATEST($1::uuid, $2::uuid)
       RETURNING user_a`, [req.user.id, other]
   );
   // my outgoing pending request cancels as before…
-  const { rows: cancelled } = await pool.query(
+  const { rows: cancelled } = await db.query(
     `UPDATE friend_requests SET status='cancelled', responded_at=now()
       WHERE from_user = $1 AND to_user = $2 AND status = 'pending' RETURNING id`,
     [req.user.id, other]
@@ -1024,12 +1092,12 @@ app.delete('/api/friends/:userId', requireAuth, ah(async (req, res) => {
   if (!fw.length && !cancelled.length)
     throw new HttpError(404, 'You are not friends with that user.');
   // …and the other side's pending request to ME closes as well.
-  await pool.query(
+  await db.query(
     `UPDATE friend_requests SET status='cancelled', responded_at=now()
       WHERE from_user = $2 AND to_user = $1 AND status = 'pending'`,
     [req.user.id, other]
   );
-  const { rows: who } = await pool.query('SELECT username, display_name FROM users WHERE id = $1', [other]);
+  const { rows: who } = await db.query('SELECT username, display_name FROM users WHERE id = $1', [other]);
   // v61 + v65: both sides refresh live (the removed friend learns who removed them).
   rtHub.sendToUser(other, {
     type: 'friends.changed', reason: cancelled.length ? 'cancelled' : 'removed_by',
@@ -1092,9 +1160,9 @@ app.use((err, req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
-const httpServer = app.listen(PORT, '0.0.0.0', async () => {
-  console.log(`ART ARENA — auth service listening on 0.0.0.0:${PORT} (dev=${DEV})`);
-  console.log('GOOGLE auth: ' + (googleAuth.isConfigured()
+
+async function runStartupMigrations() {
+console.log('GOOGLE auth: ' + (googleAuth.isConfigured()
     ? 'configured — “Continue with Google” is live.'
     : 'not configured — Google button stays in “coming soon” until GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET are set in server/.env.'));
   console.log('DISCORD auth: ' + (discordAuth.isConfigured()
@@ -1107,14 +1175,15 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
     (mailProvider.name === 'dev-inbox'
       ? ' — codes go to the simulated inbox: GET /api/dev/outbox?to=<email> (never shown on forms).'
       : ''));
+  await db.runInScope(async () => {
   // v33: idempotent schema migrations (run on every boot; no-ops once done).
   //  - room_participants.drawing_app_key: each artist's canvas choice for the
   //    battle session (set by the "Choose your canvas" step before start).
   //  - Krita is the one fully connected integration (level 3); the canvas
   //    picker derives its Connected / Coming-soon states from this column.
   try {
-    await pool.query('ALTER TABLE room_participants ADD COLUMN IF NOT EXISTS drawing_app_key text');
-    await pool.query(`UPDATE drawing_apps SET integration_level = 3
+    await db.query('ALTER TABLE room_participants ADD COLUMN IF NOT EXISTS drawing_app_key text');
+    await db.query(`UPDATE drawing_apps SET integration_level = 3
                         WHERE app_key = 'krita' AND integration_level < 3`);
     console.log('MIGRATE v33: canvas selection ready (room_participants.drawing_app_key, krita=level 3)');
   } catch (e) { console.error('[migrate] v33 migration failed:', e.message); }
@@ -1123,8 +1192,8 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
   //  - battle_rooms.auto_start:  matchmaking rooms start themselves once
   //    every seated artist has picked a canvas
   try {
-    await pool.query(`ALTER TABLE battle_rooms ADD COLUMN IF NOT EXISTS battle_mode text NOT NULL DEFAULT '1v1'`);
-    await pool.query(`ALTER TABLE battle_rooms ADD COLUMN IF NOT EXISTS auto_start boolean NOT NULL DEFAULT false`);
+    await db.query(`ALTER TABLE battle_rooms ADD COLUMN IF NOT EXISTS battle_mode text NOT NULL DEFAULT '1v1'`);
+    await db.query(`ALTER TABLE battle_rooms ADD COLUMN IF NOT EXISTS auto_start boolean NOT NULL DEFAULT false`);
     console.log('MIGRATE v35: room controls ready (battle_rooms.battle_mode, auto_start) — matchmaking live');
   } catch (e) { console.error('[migrate] v35 migration failed:', e.message); }
   // v36: idempotent schema migration — private room codes + battle countdown.
@@ -1135,15 +1204,15 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
   //    zero. The schema already had the 'countdown' status + its legal
   //    transitions; this adds the clock that keeps every client in sync.
   try {
-    await pool.query(`ALTER TABLE battle_rooms ALTER COLUMN code TYPE varchar(12)`);
-    await pool.query('ALTER TABLE battles ADD COLUMN IF NOT EXISTS countdown_ends_at timestamptz');
+    await db.query(`ALTER TABLE battle_rooms ALTER COLUMN code TYPE varchar(12)`);
+    await db.query('ALTER TABLE battles ADD COLUMN IF NOT EXISTS countdown_ends_at timestamptz');
     console.log('MIGRATE v36: room codes widened (varchar 12) + battle countdown ready (battles.countdown_ends_at)');
   } catch (e) { console.error('[migrate] v36 migration failed:', e.message); }
   // v36: the "None" battle type. ALTER TYPE … ADD VALUE must run autocommit
   // (not inside BEGIN), so it is its own guarded step; IF NOT EXISTS keeps
   // reboots idempotent.
   try {
-    await pool.query(`ALTER TYPE result_method ADD VALUE IF NOT EXISTS 'none'`);
+    await db.query(`ALTER TYPE result_method ADD VALUE IF NOT EXISTS 'none'`);
     console.log("MIGRATE v36: result_method enum gained 'none' (no-voting battles)");
   } catch (e) { console.error('[migrate] v36 enum migration failed:', e.message); }
   // v44/v45 migrations — ordered, INDEPENDENTLY guarded steps.
@@ -1666,7 +1735,7 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
   const migrationFailures = [];
   for (const [label, sql] of MIGRATION_STEPS) {
     try {
-      const r = await pool.query(sql);
+      const r = await db.query(sql);
       const n = (r.command === 'UPDATE' || r.command === 'DELETE') ? ` (${r.rowCount} rows)` : '';
       console.log(`MIGRATE ${label}${n}`);
     } catch (e) {
@@ -1674,9 +1743,10 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
       console.error(`[migrate] FAILED — ${label}: ${e.message}`);
     }
   }
+  migrationFailureState = [...migrationFailures];
   // Post-migration verification: everything the runtime queries depend on.
   try {
-    const v = await pool.query(`SELECT
+    const v = await db.query(`SELECT
         EXISTS(SELECT 1 FROM information_schema.columns
                 WHERE table_name='battle_rooms' AND column_name='deleted_at') AS deleted_at,
         EXISTS(SELECT 1 FROM information_schema.tables
@@ -1696,26 +1766,206 @@ const httpServer = app.listen(PORT, '0.0.0.0', async () => {
         '. If this is a permissions problem, run server/migrations-v45.sql as the database owner.');
     }
   } catch (e) {
+    schemaState = ['verification_failed'];
     console.error('[migrate] verification query failed:', e.message);
   }
   // Phase 6: self-seed the randomizer word pool (no-op when already loaded).
   try { await ensureRandomizerSeed(); }
   catch (e) { console.error('[seed] randomizer pool seeding failed:', e.message); }
-});
-// Phase 5: the real-time hub (WebSocket) shares this HTTP server — no
-// second port, no second process.
-initRealtime(httpServer, {
-  canViewRoom: rooms.canViewRoom,
-  onUserDisconnect: matchmaking.handleDisconnect, // v35: drop queue rows on socket loss
-});
-rooms.startCountdownSweeper(); // v36: flip 'countdown' battles to 'active' on the server clock
-rooms.startRematchSweeper();  // v51: expire 2-minute-old rematch requests server-side
-battleEnd.startBattleEndSweeper(); // v44: complete 'active' battles when their clock runs out
-twitch.startLiveSweeper(); // v62: verify preparing/live sessions against Helix Get Streams (EventSub is the push path when configured)
+  });
+}
 
-process.on('SIGTERM', async () => {
-  closeRealtime();
-  httpServer.close();
-  await pool.end();
-  process.exit(0);
+async function startServer() {
+  await runStartupMigrations();
+
+  const httpServer = await new Promise((resolve, reject) => {
+    const server = app.listen(PORT, '0.0.0.0');
+    server.once('error', reject);
+    server.once('listening', () => resolve(server));
+  });
+  startupHttpServer = httpServer;
+
+  console.log(`ART ARENA — auth service listening on 0.0.0.0:${PORT} (dev=${DEV})`);
+
+  initRealtime(httpServer, {
+    canViewRoom: rooms.canViewRoom,
+    onUserDisconnect: matchmaking.handleDisconnect, // v35: drop queue rows on socket loss
+  });
+  matchmaking.startMatchmakingSweepers(); // Start stale-queue and deadline sweepers.
+rooms.startCountdownSweeper(); // v36: flip 'countdown' battles to 'active' on the server clock
+  rooms.startRematchSweeper();  // v51: expire 2-minute-old rematch requests server-side
+  battleEnd.startBattleEndSweeper(); // v44: complete 'active' battles when their clock runs out
+  twitch.startLiveSweeper(); // v62: verify preparing/live sessions against Helix Get Streams (EventSub is the push path when configured)
+  startNotificationSweep(); // managed 5-minute notification expiry sweep
+
+  let shutdownPromise = null;
+
+  async function shutdown(signal) {
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = (async () => {
+      console.log('[shutdown] ' + signal + ' received; beginning graceful shutdown.');
+
+      const failures = [];
+
+      const serverClosed = new Promise((resolve, reject) => {
+        try {
+          httpServer.close(error => {
+            if (error) reject(error);
+            else resolve();
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
+
+      const community = require('./community');
+      const youtubeModule = require('./youtube');
+
+      const cleanupOperations = [
+        ['realtime', () => closeRealtime()],
+        ['matchmaking sweepers', () => matchmaking.stopMatchmakingSweepers()],
+  ['room sweepers', () => rooms.stopRoomSweepers()],
+        ['battle-end sweeper', () => battleEnd.stopBattleEndSweeper()],
+        ['Twitch live sweeper', () => twitch.stopLiveSweeper()],
+        ['notification sweeper', () => stopNotificationSweep()],
+      ];
+
+      const results = await Promise.allSettled(
+        cleanupOperations.map(([label, operation]) =>
+          Promise.resolve().then(operation).catch(error => {
+            throw new Error(label + ': ' + (error && error.message || error));
+          })
+        )
+      );
+
+      for (let i = 0; i < results.length; i++) {
+        if (results[i].status === 'rejected') {
+          failures.push(results[i].reason);
+          console.error('[shutdown] cleanup failed:', results[i].reason);
+        }
+      }
+
+      try {
+        await serverClosed;
+        console.log('[shutdown] HTTP server closed.');
+      } catch (error) {
+        failures.push(error);
+        console.error('[shutdown] HTTP server close failed:', error);
+      }
+
+      const transientCleanupOperations = [
+        ['Google OAuth cleanup', () => googleAuth.stopGoogleAuthCleanup()],
+        ['Discord OAuth cleanup', () => discordAuth.stopDiscordAuthCleanup()],
+        ['Twitch OAuth cleanup', () => twitch.stopTwitchFlowCleanup()],
+        ['Community cleanup', () => community.stopCommunityCleanup()],
+        ['YouTube cleanup', () => youtubeModule.stopYouTubeFlowCleanup()],
+      ];
+
+      const transientResults = await Promise.allSettled(
+        transientCleanupOperations.map(([label, operation]) =>
+          Promise.resolve().then(operation).catch(error => {
+            throw new Error(label + ': ' + (error && error.message || error));
+          })
+        )
+      );
+
+      for (const result of transientResults) {
+        if (result.status === 'rejected') {
+          failures.push(result.reason);
+          console.error('[shutdown] transient cleanup failed:', result.reason);
+        }
+      }
+
+      try {
+        await db.close();
+        console.log('[shutdown] database facade closed.');
+      } catch (error) {
+        failures.push(error);
+        console.error('[shutdown] database close failed:', error);
+      }
+
+      process.exitCode = failures.length ? 1 : 0;
+
+      console.log(
+        '[shutdown] graceful shutdown finished; failures=' + failures.length
+      );
+    })();
+
+    return shutdownPromise;
+  }
+
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM').catch(error => {
+      console.error('[shutdown] unexpected SIGTERM shutdown failure:', error);
+      process.exitCode = 1;
+    });
+  });
+
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT').catch(error => {
+      console.error('[shutdown] unexpected SIGINT shutdown failure:', error);
+      process.exitCode = 1;
+    });
+  });
+}
+
+startServer().catch(async error => {
+  console.error('[startup] Art Arena failed to start:', error);
+
+  const cleanupGroups = [
+    [
+      ['realtime', () => closeRealtime()],
+      ['matchmaking sweepers', () => matchmaking.stopMatchmakingSweepers()],
+      ['room sweepers', () => rooms.stopRoomSweepers()],
+      ['battle-end sweeper', () => battleEnd.stopBattleEndSweeper()],
+      ['Twitch live sweeper', () => twitch.stopLiveSweeper()],
+      ['notification sweeper', () => stopNotificationSweep()],
+    ],
+    [
+      ['HTTP listener', () => new Promise((resolve, reject) => {
+        const server = startupHttpServer;
+        if (!server || !server.listening) {
+          resolve();
+          return;
+        }
+        server.close(closeError => {
+          if (closeError) reject(closeError);
+          else resolve();
+        });
+      })],
+    ],
+    [
+      ['Google OAuth cleanup', () => googleAuth.stopGoogleAuthCleanup()],
+      ['Discord OAuth cleanup', () => discordAuth.stopDiscordAuthCleanup()],
+      ['Twitch OAuth cleanup', () => twitch.stopTwitchFlowCleanup()],
+      ['Community cleanup', () => require('./community').stopCommunityCleanup()],
+      ['YouTube cleanup', () => youtube.stopYouTubeFlowCleanup()],
+    ],
+  ];
+
+  for (const group of cleanupGroups) {
+    const results = await Promise.allSettled(
+      group.map(([label, operation]) =>
+        Promise.resolve().then(operation).catch(cleanupError => {
+          throw new Error(label + ': ' + (cleanupError && cleanupError.message || cleanupError));
+        })
+      )
+    );
+
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.error('[startup] Resource cleanup failed:', result.reason);
+      }
+    }
+  }
+
+  try {
+    await db.close();
+    console.log('[startup] Database facade closed after startup failure.');
+  } catch (cleanupError) {
+    console.error('[startup] Database cleanup failed:', cleanupError);
+  }
+
+  process.exitCode = 1;
 });

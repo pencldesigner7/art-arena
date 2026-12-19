@@ -11,7 +11,7 @@
 // ---------------------------------------------------------------------------
 const express = require('express');
 const multer = require('multer');
-const { pool, HttpError, ah, avatarUrlOf, requireAuth } = require("./lib");
+const { db, HttpError, ah, avatarUrlOf, requireAuth } = require('./lib');
 const { notifyUser } = require('./notify');
 const rt = require('./realtime');
 const router = express.Router();
@@ -35,7 +35,16 @@ function rate(userId, kind) {
   if (!b || now - b.t0 > L.ms) { b = { t0: now, n: 0 }; buckets.set(key, b); }
   if (++b.n > L.n) throw new HttpError(429, 'Too many actions — slow down a little.');
 }
-setInterval(() => { const now = Date.now(); for (const [k, b] of buckets) if (now - b.t0 > 3600e3) buckets.delete(k); }, 600e3).unref();
+const communityCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of buckets) if (now - b.t0 > 3600e3) buckets.delete(k);
+}, 600e3);
+if (communityCleanupTimer.unref) communityCleanupTimer.unref();
+
+function stopCommunityCleanup() {
+  clearInterval(communityCleanupTimer);
+  buckets.clear();
+}
 
 // ---- tags (§17): normalized, de-duplicated, capped — no tag spam
 function normalizeTags(input) {
@@ -50,7 +59,7 @@ function normalizeTags(input) {
 }
 
 async function blockPair(a, b) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM blocks WHERE (blocker_id=$1 AND blocked_id=$2) OR (blocker_id=$2 AND blocked_id=$1)`, [a, b]);
   return !!rows[0];
 }
@@ -75,7 +84,7 @@ function postCard(r) {
 
 async function battleContext(ids) {
   if (!ids.length) return new Map();
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.id, b.status, bc.summary_text, br.winner_id,
        (SELECT json_agg(json_build_object('user_id', bp.user_id, 'username', u.username,
           'display_name', u.display_name, 'outcome', bp.outcome) ORDER BY bp.seat)
@@ -94,7 +103,7 @@ async function battleContext(ids) {
 // ARTWORK BYTES — immutable key, long cache (same discipline as avatars)
 // ---------------------------------------------------------------------------
 async function artHandler(req, res) {
-  const { rows } = await pool.query(`SELECT data, mime FROM community_artwork WHERE storage_key=$1`, [String(req.params.key)]);
+  const { rows } = await db.query(`SELECT data, mime FROM community_artwork WHERE storage_key=$1`, [String(req.params.key)]);
   if (!rows[0]) throw new HttpError(404, 'Artwork not found.');
   res.set('Cache-Control', 'public, max-age=31536000, immutable');
   res.set('Content-Type', rows[0].mime);
@@ -121,12 +130,12 @@ router.post('/posts', upload.single('image'), ah(async (req, res) => {
   let battleId = String(body.battle_id || '').trim() || null;
   if (battleId) {
     // §54: battle association is CANONICAL — only a real battle you fought in
-    const { rows } = await pool.query(
+    const { rows } = await db.query(
       `SELECT 1 FROM battle_participants WHERE battle_id=$1 AND user_id=$2`, [battleId, me]);
     if (!rows[0]) throw new HttpError(403, 'You can only associate artwork with your own battles.');
   }
   const key = 'art-' + me.slice(0, 8) + '-' + Date.now().toString(36) + '-' + require('crypto').randomBytes(3).toString('hex');
-  const client = await pool.connect();
+  const client = await db.connect();
   let post;
   try {
     await client.query('BEGIN');
@@ -142,7 +151,7 @@ router.post('/posts', upload.single('image'), ah(async (req, res) => {
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
-  } finally { client.release(); }
+  } finally { await client.release(); }
   res.status(201).json({ id: post.id, created_at: post.created_at, tool });
 }));
 
@@ -166,7 +175,7 @@ async function feed(res, me, extraWhere, params) {
   if (params.sort === 'for-you')
     order = `EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.following_id=p.author_id) DESC, p.created_at DESC, p.id DESC`;
   const trendingWhere = params.sort === 'trending' ? `AND p.created_at > now() - interval '7 days'` : '';
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT ${POST_COLS}, ${POST_ME}
        FROM community_posts p JOIN users u ON u.id = p.author_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE p.status = 'visible' AND p.visibility = 'public'
@@ -190,7 +199,7 @@ router.get('/posts/following', ah(async (req, res) =>
 // ---- artwork page (§12)
 router.get('/posts/:id', ah(async (req, res) => {
   const me = req.user.id;
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT ${POST_COLS}, ${POST_ME},
             EXISTS(SELECT 1 FROM follows f WHERE f.follower_id=$2 AND f.following_id=p.author_id) AS following_author
        FROM community_posts p JOIN users u ON u.id = p.author_id LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -212,14 +221,14 @@ router.patch('/posts/:id', ah(async (req, res) => {
   if (b.tags !== undefined) { args.push(normalizeTags(b.tags)); sets.push(`tags=$${args.length}`); }
   if (!sets.length) throw new HttpError(400, 'Nothing to update.');
   args.push(req.params.id, me);
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE community_posts SET ${sets.join(', ')} WHERE id=$${args.length - 1} AND author_id=$${args.length} AND status <> 'removed' RETURNING id`,
     args);
   if (!rows[0]) throw new HttpError(403, 'Only the artist can edit this artwork.');
   res.json({ ok: true });
 }));
 router.delete('/posts/:id', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE community_posts SET status='removed' WHERE id=$1 AND author_id=$2 RETURNING id`,
     [req.params.id, req.user.id]);
   if (!rows[0]) throw new HttpError(403, 'Only the artist can delete this artwork.');
@@ -232,10 +241,10 @@ router.delete('/posts/:id', ah(async (req, res) => {
 router.post('/posts/:id/like', ah(async (req, res) => {
   const me = req.user.id;
   rate(me, 'like');
-  const { rows: p } = await pool.query(`SELECT author_id, status FROM community_posts WHERE id=$1`, [req.params.id]);
+  const { rows: p } = await db.query(`SELECT author_id, status FROM community_posts WHERE id=$1`, [req.params.id]);
   if (!p[0] || p[0].status !== 'visible') throw new HttpError(404, 'Artwork not found.');
   if (p[0].author_id !== me && await blockPair(me, p[0].author_id)) throw new HttpError(403, 'You cannot interact with this artist.');
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
@@ -249,11 +258,11 @@ router.post('/posts/:id/like', ah(async (req, res) => {
     await client.query('COMMIT');
     res.json({ liked: true, like_count: c.rows[0].like_count });
   } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
-  finally { client.release(); }
+  finally { await client.release(); }
 }));
 router.delete('/posts/:id/like', ah(async (req, res) => {
   const me = req.user.id;
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
@@ -263,7 +272,7 @@ router.delete('/posts/:id/like', ah(async (req, res) => {
     await client.query('COMMIT');
     res.json({ liked: false, like_count: c.rows[0] ? c.rows[0].like_count : 0 });
   } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
-  finally { client.release(); }
+  finally { await client.release(); }
 }));
 
 // ---------------------------------------------------------------------------
@@ -271,22 +280,22 @@ router.delete('/posts/:id/like', ah(async (req, res) => {
 // ---------------------------------------------------------------------------
 router.post('/posts/:id/save', ah(async (req, res) => {
   rate(req.user.id, 'save');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `INSERT INTO artwork_saves (user_id, post_id)
      SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM community_posts p WHERE p.id=$2 AND p.status='visible')
      ON CONFLICT DO NOTHING RETURNING 1`, [req.user.id, req.params.id]);
   if (!rows[0]) {
-    const { rows: p } = await pool.query(`SELECT 1 FROM community_posts WHERE id=$1 AND status='visible'`, [req.params.id]);
+    const { rows: p } = await db.query(`SELECT 1 FROM community_posts WHERE id=$1 AND status='visible'`, [req.params.id]);
     if (!p[0]) throw new HttpError(404, 'Artwork not found.');
   }
   res.json({ saved: true });
 }));
 router.delete('/posts/:id/save', ah(async (req, res) => {
-  await pool.query(`DELETE FROM artwork_saves WHERE user_id=$1 AND post_id=$2`, [req.user.id, req.params.id]);
+  await db.query(`DELETE FROM artwork_saves WHERE user_id=$1 AND post_id=$2`, [req.user.id, req.params.id]);
   res.json({ saved: false });
 }));
 router.get('/saves', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT ${POST_COLS}, ${POST_ME}
        FROM artwork_saves s JOIN community_posts p ON p.id = s.post_id JOIN users u ON u.id = p.author_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE s.user_id = $1 AND p.status = 'visible' AND ${noBlock('$1', 'p.author_id')}
@@ -299,7 +308,7 @@ router.get('/saves', ah(async (req, res) => {
 // ---------------------------------------------------------------------------
 router.get('/posts/:id/comments', ah(async (req, res) => {
   const me = req.user.id;
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT c.id, c.body, c.created_at, c.user_id AS author_id, u.username, u.display_name, up.avatar_storage_key,
        (SELECT count(*) FROM community_comments r WHERE r.parent_id = c.id AND r.status = 'visible') AS reply_count
        FROM community_comments c JOIN users u ON u.id = c.user_id LEFT JOIN user_profiles up ON up.user_id = u.id
@@ -310,7 +319,7 @@ router.get('/posts/:id/comments', ah(async (req, res) => {
 }));
 router.get('/comments/:id/replies', ah(async (req, res) => {
   const me = req.user.id;
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT c.id, c.body, c.created_at, c.user_id AS author_id, u.username, u.display_name, up.avatar_storage_key
        FROM community_comments c JOIN users u ON u.id = c.user_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE c.parent_id = $2 AND c.status = 'visible' AND ${noBlock('$1', 'c.user_id')}
@@ -323,36 +332,36 @@ router.post('/posts/:id/comments', ah(async (req, res) => {
   const body = String((req.body && req.body.body) || '').trim();
   if (body.length < 1 || body.length > 2000) throw new HttpError(400, 'Comments must be 1–2000 characters.');
   const parentId = String((req.body && req.body.parent_id) || '').trim() || null;
-  const { rows: p } = await pool.query(`SELECT author_id, status FROM community_posts WHERE id=$1`, [req.params.id]);
+  const { rows: p } = await db.query(`SELECT author_id, status FROM community_posts WHERE id=$1`, [req.params.id]);
   if (!p[0] || p[0].status !== 'visible') throw new HttpError(404, 'Artwork not found.');
   if (await blockPair(me, p[0].author_id)) throw new HttpError(403, 'You cannot interact with this artist.');
   if (parentId) {
-    const { rows: par } = await pool.query(
+    const { rows: par } = await db.query(
       `SELECT post_id, parent_id, user_id AS author_id FROM community_comments WHERE id=$1 AND status='visible'`, [parentId]);
     if (!par[0] || par[0].post_id !== req.params.id) throw new HttpError(404, 'Comment not found.');
     if (par[0].parent_id) throw new HttpError(409, 'Replies stay one level deep — reply to the top comment.');
     if (await blockPair(me, par[0].author_id)) throw new HttpError(403, 'You cannot interact with this artist.');
   }
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `INSERT INTO community_comments (post_id, user_id, parent_id, body) VALUES ($1, $2, $3, $4) RETURNING id`,
     [req.params.id, me, parentId, body]);
-  await pool.query(`UPDATE community_posts SET comment_count = comment_count + 1 WHERE id=$1`, [req.params.id]);
+  await db.query(`UPDATE community_posts SET comment_count = comment_count + 1 WHERE id=$1`, [req.params.id]);
   // notify: reply target > post author; @mentions separately (§32)
-  const target = parentId ? (await pool.query(`SELECT user_id FROM community_comments WHERE id=$1`, [parentId])).rows[0].user_id : p[0].author_id;
+  const target = parentId ? (await db.query(`SELECT user_id FROM community_comments WHERE id=$1`, [parentId])).rows[0].user_id : p[0].author_id;
   if (target !== me) notifyUser(target, 'post_comment', { post_id: req.params.id, comment_id: rows[0].id, reply: !!parentId, actor: me }).catch(() => {});
   for (const m of [...new Set((body.match(/@([a-zA-Z0-9_]{3,24})/g) || []).map((s) => s.slice(1).toLowerCase()))].slice(0, 5)) {
-    const { rows: mu } = await pool.query(`SELECT id FROM users WHERE lower(username)=$1`, [m]);
+    const { rows: mu } = await db.query(`SELECT id FROM users WHERE lower(username)=$1`, [m]);
     if (mu[0] && mu[0].id !== me && mu[0].id !== target)
       notifyUser(mu[0].id, 'post_comment', { post_id: req.params.id, comment_id: rows[0].id, mention: true, actor: me }).catch(() => {});
   }
   res.status(201).json({ id: rows[0].id });
 }));
 router.delete('/comments/:id', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE community_comments SET status='removed' WHERE id=$1 AND user_id=$2 RETURNING post_id`,
     [req.params.id, req.user.id]);
   if (!rows[0]) throw new HttpError(403, 'Only the author can delete this comment.');
-  await pool.query(`UPDATE community_posts SET comment_count = GREATEST(comment_count - 1, 0) WHERE id=$1`, [rows[0].post_id]);
+  await db.query(`UPDATE community_posts SET comment_count = GREATEST(comment_count - 1, 0) WHERE id=$1`, [rows[0].post_id]);
   res.json({ ok: true });
 }));
 
@@ -363,25 +372,25 @@ router.post('/follow/:userId', ah(async (req, res) => {
   const me = req.user.id; const target = String(req.params.userId);
   if (me === target) throw new HttpError(400, 'You cannot follow yourself.');
   rate(me, 'follow');
-  const { rows: u } = await pool.query(`SELECT 1 FROM users WHERE id=$1`, [target]);
+  const { rows: u } = await db.query(`SELECT 1 FROM users WHERE id=$1`, [target]);
   if (!u[0]) throw new HttpError(404, 'Artist not found.');
   if (await blockPair(me, target)) throw new HttpError(403, 'This artist is not available for following.');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `INSERT INTO follows (follower_id, following_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING 1`, [me, target]);
   if (rows[0]) notifyUser(target, 'new_follower', { actor: me }).catch(() => {});
   res.json({ following: true });
 }));
 router.delete('/follow/:userId', ah(async (req, res) => {
-  await pool.query(`DELETE FROM follows WHERE follower_id=$1 AND following_id=$2`, [req.user.id, req.params.userId]);
+  await db.query(`DELETE FROM follows WHERE follower_id=$1 AND following_id=$2`, [req.user.id, req.params.userId]);
   res.json({ following: false });
 }));
 router.get('/follow/state/:userId', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id=$1 AND following_id=$2) AS f`, [req.user.id, req.params.userId]);
   res.json({ following: !!rows[0].f });
 }));
 router.get('/following/:userId', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, up.avatar_storage_key
        FROM follows f JOIN users u ON u.id = f.following_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE f.follower_id = $1 AND ${noBlock('$2', 'u.id')}
@@ -389,7 +398,7 @@ router.get('/following/:userId', ah(async (req, res) => {
   res.json({ users: rows.map((r) => ({ id: r.id, username: r.username, display_name: r.display_name, avatar_url: av(r) })) });
 }));
 router.get('/followers/:userId', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, up.avatar_storage_key
        FROM follows f JOIN users u ON u.id = f.follower_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE f.following_id = $1 ORDER BY f.created_at DESC LIMIT 50`, [req.params.userId]);
@@ -415,7 +424,7 @@ router.get('/artists', ah(async (req, res) => {
   const discoverWhere = discover
     ? ` AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = u.id)`
     : '';
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, up.avatar_storage_key, u.created_at,
        (SELECT count(*) FROM battle_participants bp WHERE bp.user_id = u.id) AS battles_n,
        (SELECT count(*) FROM battle_participants bp WHERE bp.user_id = u.id AND bp.outcome = 'win') AS wins_n,
@@ -429,7 +438,7 @@ router.get('/artists', ah(async (req, res) => {
 }));
 router.get('/artists/:id', ah(async (req, res) => {
   const me = req.user.id; const id = String(req.params.id);
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, up.avatar_storage_key, u.created_at,
        (SELECT count(*) FROM battle_participants bp WHERE bp.user_id = u.id) AS battles_n,
        (SELECT count(*) FROM battle_participants bp WHERE bp.user_id = u.id AND bp.outcome = 'win') AS wins_n,
@@ -440,7 +449,7 @@ router.get('/artists/:id', ah(async (req, res) => {
   if (!rows[0]) throw new HttpError(404, 'Artist not found.');
   const a = rows[0];
   if (me !== id && await blockPair(me, id)) throw new HttpError(404, 'Artist not found.');
-  const { rows: posts } = await pool.query(
+  const { rows: posts } = await db.query(
     `SELECT ${POST_COLS}, ${POST_ME}
        FROM community_posts p JOIN users u ON u.id = p.author_id LEFT JOIN user_profiles up ON up.user_id = u.id
       WHERE p.author_id = $1 AND p.status = 'visible' AND p.visibility = 'public'
@@ -470,12 +479,12 @@ router.post('/report', ah(async (req, res) => {
   const targetId = String(b.target_id || '');
   if (!type || !reason || !targetId) throw new HttpError(400, 'A target and a reason are required.');
   const exists = type === 'post'
-    ? await pool.query(`SELECT 1 FROM community_posts WHERE id=$1`, [targetId])
+    ? await db.query(`SELECT 1 FROM community_posts WHERE id=$1`, [targetId])
     : type === 'comment'
-      ? await pool.query(`SELECT 1 FROM community_comments WHERE id=$1`, [targetId])
-      : await pool.query(`SELECT 1 FROM users WHERE id=$1`, [targetId]);
+      ? await db.query(`SELECT 1 FROM community_comments WHERE id=$1`, [targetId])
+      : await db.query(`SELECT 1 FROM users WHERE id=$1`, [targetId]);
   if (!exists.rows[0]) throw new HttpError(404, 'Nothing to report.');
-  await pool.query(
+  await db.query(
     `INSERT INTO reports (reporter_id, target_type, target_id, reason, details) VALUES ($1, $2, $3, $4, $5)`,
     [me, type, targetId, reason, String(b.details || '').slice(0, 1000) || null]);
   res.json({ ok: true }); // no content auto-removed (§34)
@@ -497,13 +506,13 @@ router.get('/search', ah(async (req, res) => {
   const like = '%' + q.replace(/[%_\\]/g, (m) => '\\' + m) + '%';
   const ESC = '\\';
   const [artists, posts, battles, tags] = await Promise.all([
-    pool.query(
+    db.query(
       `SELECT u.id, u.username, up.avatar_storage_key, up.updated_at
          FROM users u LEFT JOIN user_profiles up ON up.user_id = u.id
         WHERE (u.username ILIKE $2 ESCAPE $3 OR u.display_name ILIKE $2 ESCAPE $3)
           AND u.id <> $1 AND ${noBlock('$1', 'u.id')}
         ORDER BY u.username LIMIT 8`, [me, like, ESC]),
-    pool.query(
+    db.query(
       `SELECT ${POST_COLS}, ${POST_ME}
          FROM community_posts p JOIN users u ON u.id = p.author_id LEFT JOIN user_profiles up ON up.user_id = u.id
         WHERE p.status = 'visible' AND p.visibility = 'public'
@@ -511,14 +520,14 @@ router.get('/search', ah(async (req, res) => {
                OR EXISTS (SELECT 1 FROM unnest(p.tags) t WHERE t ILIKE $3 ESCAPE $4))
           AND ${noBlock('$1', 'p.author_id')}
         ORDER BY p.created_at DESC LIMIT 8`, [me, me, like, ESC]),
-    pool.query(
+    db.query(
       `SELECT b.id, bc.summary_text AS theme, r.code AS room_code,
               (SELECT winner_id FROM battle_results br WHERE br.battle_id = b.id ORDER BY br.decided_at DESC LIMIT 1) AS winner_id
          FROM battles b JOIN battle_rooms r ON r.id = b.room_id
          LEFT JOIN battle_challenges bc ON bc.battle_id = b.id
         WHERE b.status IN ('result', 'complete') AND COALESCE(bc.summary_text, r.name) ILIKE $1 ESCAPE $2
         ORDER BY b.created_at DESC LIMIT 8`, [like, ESC]),
-    pool.query(
+    db.query(
       `SELECT DISTINCT t FROM community_posts p, unnest(p.tags) t
         WHERE t ILIKE $1 ESCAPE $2 AND p.status = 'visible' ORDER BY t LIMIT 10`, [like, ESC]),
   ]);
@@ -540,12 +549,12 @@ router.get('/search', ah(async (req, res) => {
 router.get('/profile/:id', ah(async (req, res) => {
   const id = String(req.params.id || ''), me = req.user.id;
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(400, 'Invalid artist id.');
-  const { rows: [u] } = await pool.query(
+  const { rows: [u] } = await db.query(
     `SELECT u.id, u.username, u.display_name, up.avatar_storage_key, up.updated_at
        FROM users u LEFT JOIN user_profiles up ON up.user_id = u.id WHERE u.id = $1`, [id]);
   if (!u) throw new HttpError(404, 'Artist not found.');
   const [posts, battles, follow] = await Promise.all([
-    pool.query(
+    db.query(
       `SELECT ${POST_COLS},
               EXISTS(SELECT 1 FROM community_post_likes l WHERE l.post_id = p.id AND l.user_id = $1) AS liked_by_me,
               EXISTS(SELECT 1 FROM artwork_saves s WHERE s.post_id = p.id AND s.user_id = $1) AS saved_by_me
@@ -553,7 +562,7 @@ router.get('/profile/:id', ah(async (req, res) => {
         WHERE p.author_id = $2 AND p.status = 'visible' AND p.visibility = 'public'
           AND ${noBlock('$1', 'p.author_id')}
         ORDER BY p.created_at DESC LIMIT 12`, [me, id]),
-    pool.query(
+    db.query(
       `SELECT b.id AS battle_id, b.competition_type, bc.summary_text AS theme, bp.outcome,
               (SELECT winner_id FROM battle_results br WHERE br.battle_id = b.id ORDER BY br.decided_at DESC LIMIT 1) AS winner_id,
               (SELECT p2.id FROM community_posts p2
@@ -562,7 +571,7 @@ router.get('/profile/:id', ah(async (req, res) => {
          LEFT JOIN battle_challenges bc ON bc.battle_id = b.id
         WHERE bp.user_id = $1 AND b.status IN ('result', 'complete')
         ORDER BY COALESCE(b.official_end_time, b.created_at) DESC LIMIT 10`, [id]),
-    pool.query(`SELECT 1 AS f FROM follows WHERE follower_id = $1 AND following_id = $2`, [me, id]),
+    db.query(`SELECT 1 AS f FROM follows WHERE follower_id = $1 AND following_id = $2`, [me, id]),
   ]);
   const wins = battles.rows.filter((r) => r.outcome === 'win').length;
   const ga = battles.rows.filter((r) => r.competition_type === 'grand_arena');
@@ -598,11 +607,11 @@ router.get('/profile/:id', ah(async (req, res) => {
 // Self / blocked / already-seated artists are ineligible, honestly reported.
 async function challengeStateFor(me, id) {
   if (id === me) return { eligible: false, state: 'self', reason: 'You cannot challenge yourself.' };
-  const { rows: [u] } = await pool.query(
+  const { rows: [u] } = await db.query(
     `SELECT id, username, account_status FROM users WHERE id = $1`, [id]);
   if (!u || u.account_status !== 'active') return null;
   if (await blockPair(me, id)) return { eligible: false, state: 'blocked', reason: 'Challenges are unavailable between you two.' };
-  const { rows: [n] } = await pool.query(
+  const { rows: [n] } = await db.query(
     `SELECT payload->>'handled' AS handled, payload->>'from_user_id' AS from_id, created_at
        FROM notifications
       WHERE type = 'room_invitation'
@@ -633,7 +642,7 @@ router.post('/challenge/:id', ah(async (req, res) => {
   if (id === me) throw new HttpError(400, 'You cannot challenge yourself.');
   // Serialize same-pair requests; button disabling is only a UX aid, not the
   // duplicate guard. The lock remains held until the real invite is inserted.
-  const lock = await pool.connect();
+  const lock = await db.connect();
   try {
     await lock.query('BEGIN');
     await lock.query(`SELECT pg_advisory_xact_lock(hashtextextended(LEAST($1::text,$2::text)||':'||GREATEST($1::text,$2::text),0))`, [me, id]);
@@ -642,7 +651,7 @@ router.post('/challenge/:id', ah(async (req, res) => {
     if (!st.eligible) throw new HttpError(403, st.reason || 'This artist cannot be challenged right now.');
     if (st.state === 'pending') throw new HttpError(409, 'Your challenge is already waiting for their answer.');
     // Reuse the current hosted 1v1 lobby or open one via the canonical room API.
-    const { rows: mine } = await pool.query(
+    const { rows: mine } = await db.query(
       `SELECT r.code FROM battle_rooms r
         WHERE r.deleted_at IS NULL AND r.host_id = $1 AND r.status = 'lobby'
           AND COALESCE(r.battle_mode, '1v1') = '1v1' AND r.max_players = 2
@@ -662,12 +671,12 @@ router.post('/challenge/:id', ah(async (req, res) => {
   } catch (e) {
     try { await lock.query('ROLLBACK'); } catch (_) {}
     throw e;
-  } finally { lock.release(); }
+  } finally { await lock.release(); }
 }));
 router.post('/challenge/:id/cancel', ah(async (req, res) => {
   const me=req.user.id, id=String(req.params.id||'');
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(400,'Invalid artist id.');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `WITH target AS (
        SELECT id FROM notifications
         WHERE user_id=$1 AND type='room_invitation' AND payload->>'from_user_id'=$2
@@ -687,11 +696,11 @@ const personRow = (r) => ({ id: r.id, username: r.username, display_name: r.disp
 router.get('/safety', ah(async (req, res) => {
   const me = req.user.id;
   const [bl, mu] = await Promise.all([
-    pool.query(
+    db.query(
       `SELECT u.id, u.username, u.display_name, up.avatar_storage_key, up.updated_at
          FROM blocks b JOIN users u ON u.id = b.blocked_id LEFT JOIN user_profiles up ON up.user_id = u.id
         WHERE b.blocker_id = $1 ORDER BY b.created_at DESC`, [me]),
-    pool.query(
+    db.query(
       `SELECT u.id, u.username, u.display_name, up.avatar_storage_key, up.updated_at
          FROM mutes m JOIN users u ON u.id = m.muted_id LEFT JOIN user_profiles up ON up.user_id = u.id
         WHERE m.muter_id = $1 ORDER BY m.created_at DESC`, [me]),
@@ -702,41 +711,41 @@ router.post('/block/:id', ah(async (req, res) => {
   const me = req.user.id, id = String(req.params.id || '');
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(400, 'Invalid user id.');
   if (id === me) throw new HttpError(400, 'You cannot block yourself.');
-  await pool.query(`INSERT INTO blocks (blocker_id, blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [me, id]);
+  await db.query(`INSERT INTO blocks (blocker_id, blocked_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [me, id]);
   // block overrides follow — both directions die server-side
-  await pool.query(`DELETE FROM follows WHERE (follower_id=$1 AND following_id=$2) OR (follower_id=$2 AND following_id=$1)`, [me, id]);
+  await db.query(`DELETE FROM follows WHERE (follower_id=$1 AND following_id=$2) OR (follower_id=$2 AND following_id=$1)`, [me, id]);
   res.json({ ok: true });
 }));
 router.delete('/block/:id', ah(async (req, res) => {
-  await pool.query(`DELETE FROM blocks WHERE blocker_id=$1 AND blocked_id=$2`, [req.user.id, String(req.params.id)]);
+  await db.query(`DELETE FROM blocks WHERE blocker_id=$1 AND blocked_id=$2`, [req.user.id, String(req.params.id)]);
   res.json({ ok: true });
 }));
 router.post('/mute/:id', ah(async (req, res) => {
   const me = req.user.id, id = String(req.params.id || '');
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(400, 'Invalid user id.');
   if (id === me) throw new HttpError(400, 'You cannot mute yourself.');
-  await pool.query(`INSERT INTO mutes (muter_id, muted_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [me, id]);
+  await db.query(`INSERT INTO mutes (muter_id, muted_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [me, id]);
   res.json({ ok: true });
 }));
 router.delete('/mute/:id', ah(async (req, res) => {
-  await pool.query(`DELETE FROM mutes WHERE muter_id=$1 AND muted_id=$2`, [req.user.id, String(req.params.id)]);
+  await db.query(`DELETE FROM mutes WHERE muter_id=$1 AND muted_id=$2`, [req.user.id, String(req.params.id)]);
   res.json({ ok: true });
 }));
 
 // ---- phase 7: moderation queue (roles enforced server-side) --------------
 async function requireMod(id) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM user_roles WHERE user_id = $1 AND role IN ('admin','moderator')`, [id]);
   if (!rows[0]) throw new HttpError(403, 'Moderators only.');
 }
 router.get('/moderation/role', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM user_roles WHERE user_id = $1 AND role IN ('admin','moderator')`, [req.user.id]);
   res.json({ moderator: !!rows[0] });
 }));
 router.get('/moderation/queue', ah(async (req, res) => {
   await requireMod(req.user.id);
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT r.id, r.target_type, r.target_id, r.reason, r.details, r.created_at,
             rep.username AS reporter,
             p.title AS post_title, p.status AS post_status, p.caption AS post_caption,
@@ -758,7 +767,7 @@ router.post('/moderation/action', ah(async (req, res) => {
   const table = target_type === 'post' ? 'community_posts' : target_type === 'comment' ? 'community_comments' : null;
   if (!table) throw new HttpError(400, 'Unknown target type.');
   // statuses are retained, never destroyed — evidence stays in the queue row
-  const { rowCount } = await pool.query(`UPDATE ${table} SET status = $2 WHERE id = $1`, [target_id, status]);
+  const { rowCount } = await db.query(`UPDATE ${table} SET status = $2 WHERE id = $1`, [target_id, status]);
   if (!rowCount) throw new HttpError(404, 'Target not found.');
   res.json({ ok: true, status });
 }));
@@ -766,7 +775,7 @@ router.post('/moderation/action', ah(async (req, res) => {
 // recent decided battles of the viewer — feeds the composer's optional
 // battle link (only battles the publisher genuinely fought in).
 router.get('/my-battles', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.id, bc.summary_text AS theme
        FROM battle_participants bp JOIN battles b ON b.id = bp.battle_id
        LEFT JOIN battle_challenges bc ON bc.battle_id = b.id
@@ -775,4 +784,4 @@ router.get('/my-battles', ah(async (req, res) => {
   res.json({ battles: rows });
 }));
 
-module.exports = { router, artHandler };
+module.exports = { router, artHandler, stopCommunityCleanup };

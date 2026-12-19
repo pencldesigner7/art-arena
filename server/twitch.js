@@ -62,7 +62,7 @@
  */
 const crypto = require('crypto');
 const express = require('express');
-const { pool, DEV, HttpError, ah, requireAuth } = require('./lib');
+const { db, DEV, HttpError, ah, requireAuth } = require('./lib');
 const rt = require('./realtime'); // v62: the EXISTING hub — never a parallel one
 
 const router = express.Router();
@@ -130,10 +130,16 @@ function safeReturnTo(raw) {
 // account to anyone but the user who started the flow.
 // ---------------------------------------------------------------------------
 const flows = new Map();
-setInterval(() => {
+const flowExpiryTimer = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of flows) if (now - v.createdAt > FLOW_TTL_MS) flows.delete(k);
-}, 60 * 1000).unref();
+}, 60 * 1000);
+if (flowExpiryTimer.unref) flowExpiryTimer.unref();
+
+function stopTwitchFlowCleanup() {
+  clearInterval(flowExpiryTimer);
+  flows.clear();
+}
 
 const newOpaque = (bytes) => crypto.randomBytes(bytes).toString('base64url');
 
@@ -210,7 +216,7 @@ async function appAccessToken(env) {
 // Connection persistence (mirror of youtube_connections).
 // ---------------------------------------------------------------------------
 async function getConnection(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT user_id, twitch_user_id, login, display_name, profile_image_url,
             token_expires_at, status, connected_at, updated_at
        FROM twitch_connections
@@ -221,7 +227,7 @@ async function getConnection(userId) {
 }
 
 async function rawConnection(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT * FROM twitch_connections WHERE user_id = $1`, [userId]
   );
   return rows[0] || null;
@@ -241,7 +247,7 @@ async function usableUserToken(userId) {
   const out = await refreshAccessToken(env, conn.refresh_token);
   if (out.error) {
     if (/invalid_refresh_token|unauthorized_client|invalid_client|revoked/i.test(out.error)) {
-      await pool.query(
+      await db.query(
         `UPDATE twitch_connections SET status = 'revoked', updated_at = now() WHERE user_id = $1`,
         [userId]
       );
@@ -249,7 +255,7 @@ async function usableUserToken(userId) {
     }
     throw new HttpError(502, 'Could not refresh the Twitch authorization — please try again.');
   }
-  await pool.query(
+  await db.query(
     `UPDATE twitch_connections
         SET access_token = $2,
             refresh_token = COALESCE($3, refresh_token),
@@ -326,7 +332,7 @@ function emitSessionEvent(session, action) {
 }
 
 async function activeSessionsForBroadcaster(broadcasterId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.status, s.title, s.broadcaster_login, s.broadcaster_display_name,
             s.host_user_id, r.code AS room_code
        FROM twitch_stream_sessions s
@@ -348,7 +354,7 @@ async function applyStreamOnline(broadcasterId) {
   for (const row of rows) {
     offlineStrikes.delete(row.id);
     if (row.status === 'live') continue; // idempotent: already live
-    const { rowCount } = await pool.query(
+    const { rowCount } = await db.query(
       `UPDATE twitch_stream_sessions
           SET status = 'live', started_at = COALESCE(started_at, now()), updated_at = now()
         WHERE id = $1 AND status = 'preparing'`,
@@ -380,7 +386,7 @@ async function applyStreamOffline(broadcasterId, opts = {}) {
       if (n < OFFLINE_CONFIRM_POLLS) continue;
     }
     offlineStrikes.delete(row.id);
-    const { rowCount } = await pool.query(
+    const { rowCount } = await db.query(
       `UPDATE twitch_stream_sessions
           SET status = 'ended', ended_at = now(), updated_at = now()
         WHERE id = $1 AND status = 'live'`,
@@ -397,7 +403,7 @@ async function applyStreamOffline(broadcasterId, opts = {}) {
 }
 
 async function expireStalePreparing() {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.broadcaster_login, s.broadcaster_display_name, s.title,
             r.code AS room_code
        FROM twitch_stream_sessions s
@@ -407,7 +413,7 @@ async function expireStalePreparing() {
       ORDER BY s.created_at DESC`
   );
   for (const row of rows) {
-    await pool.query(`UPDATE twitch_stream_sessions SET status = 'ended', ended_at = now(), updated_at = now() WHERE id = $1 AND status = 'preparing'`, [row.id]);
+    await db.query(`UPDATE twitch_stream_sessions SET status = 'ended', ended_at = now(), updated_at = now() WHERE id = $1 AND status = 'preparing'`, [row.id]);
     emitSessionEvent(row, 'twitch_ended');
     if (DEV) console.log(`  ⚡ twitch preparing session expired (session ${String(row.id).slice(0, 8)}…)`);
   }
@@ -671,7 +677,7 @@ router.get('/callback', ah(async (req, res) => {
     return failRedirect(req, res, err.twitchStatus === 401 ? 'token' : 'identity');
   }
 
-  await pool.query(
+  await db.query(
     `INSERT INTO twitch_connections
        (user_id, twitch_user_id, login, display_name, profile_image_url,
         access_token, refresh_token, token_expires_at, scopes, status)
@@ -713,11 +719,11 @@ router.post('/disconnect', requireAuth, ah(async (req, res) => {
       } catch (_) { /* revocation is best-effort; the row is deleted anyway */ }
     }
     await removeEventSubSubscriptions(conn.twitch_user_id).catch(() => {});
-    await pool.query('DELETE FROM twitch_connections WHERE user_id = $1', [req.user.id]);
+    await db.query('DELETE FROM twitch_connections WHERE user_id = $1', [req.user.id]);
   }
   // End any active sessions this user hosts — the room badge must clear
   // immediately (Twitch itself may keep streaming; Art Arena stops tracking).
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, r.code AS room_code, s.broadcaster_login, s.broadcaster_display_name, s.title
        FROM twitch_stream_sessions s
        JOIN battle_rooms r ON r.id = s.room_id
@@ -725,7 +731,7 @@ router.post('/disconnect', requireAuth, ah(async (req, res) => {
     [req.user.id]
   );
   for (const row of rows) {
-    await pool.query(`UPDATE twitch_stream_sessions SET status='ended', ended_at=now(), updated_at=now() WHERE id = $1 AND status IN ('preparing','live')`, [row.id]);
+    await db.query(`UPDATE twitch_stream_sessions SET status='ended', ended_at=now(), updated_at=now() WHERE id = $1 AND status IN ('preparing','live')`, [row.id]);
     emitSessionEvent(row, 'twitch_ended');
   }
   res.json({ disconnected: true });
@@ -737,7 +743,7 @@ router.post('/disconnect', requireAuth, ah(async (req, res) => {
 // Sessions the current user is hosting (latest first) — powers the "my
 // streams" state in the Go Live UI and future Stream Studio screens.
 router.get('/sessions', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.room_id, s.battle_id, s.title, s.status, s.started_at, s.ended_at,
             s.created_at, r.code AS room_code, r.name AS room_name
        FROM twitch_stream_sessions s
@@ -762,7 +768,7 @@ router.post('/sessions', requireAuth, ah(async (req, res) => {
   if (!roomCode) throw new HttpError(400, 'A battle room is required.');
   if (!cleanTitle) throw new HttpError(400, 'A stream title is required.');
 
-  const { rows: roomRows } = await pool.query(
+  const { rows: roomRows } = await db.query(
     `SELECT r.id, r.code, r.name, r.status, r.host_id
        FROM battle_rooms r
       WHERE UPPER(r.code) = UPPER($1) AND r.deleted_at IS NULL
@@ -776,7 +782,7 @@ router.post('/sessions', requireAuth, ah(async (req, res) => {
   if (!['lobby', 'starting', 'in_battle'].includes(room.status))
     throw new HttpError(409, 'Go Live is only available while the room is open.');
 
-  const { rows: existing } = await pool.query(
+  const { rows: existing } = await db.query(
     `SELECT id, status FROM twitch_stream_sessions
       WHERE room_id = $1 AND status IN ('preparing','live') LIMIT 1`,
     [room.id]
@@ -817,14 +823,14 @@ router.post('/sessions', requireAuth, ah(async (req, res) => {
   }
 
   // Link the battle when one is already live in this room.
-  const { rows: battleRows } = await pool.query(
+  const { rows: battleRows } = await db.query(
     `SELECT id FROM battles
       WHERE room_id = $1 AND status NOT IN ('complete','cancelled','forfeited','disqualified')
       ORDER BY created_at DESC LIMIT 1`,
     [room.id]
   );
 
-  const { rows: inserted } = await pool.query(
+  const { rows: inserted } = await db.query(
     `INSERT INTO twitch_stream_sessions
        (room_id, host_user_id, battle_id,
         broadcaster_twitch_id, broadcaster_login, broadcaster_display_name,
@@ -856,7 +862,7 @@ router.post('/sessions', requireAuth, ah(async (req, res) => {
 // streaming until the broadcaster ends it; stream.offline still arrives).
 router.post('/sessions/:id/end', requireAuth, ah(async (req, res) => {
   const id = String(req.params.id || '');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.status, s.title, s.broadcaster_login, s.broadcaster_display_name,
             r.code AS room_code
        FROM twitch_stream_sessions s
@@ -868,7 +874,7 @@ router.post('/sessions/:id/end', requireAuth, ah(async (req, res) => {
   );
   const session = rows[0];
   if (!session) throw new HttpError(404, 'No active stream session found for that room.');
-  await pool.query(
+  await db.query(
     `UPDATE twitch_stream_sessions SET status = 'ended', ended_at = now(), updated_at = now() WHERE id = $1`,
     [session.id]
   );
@@ -881,7 +887,7 @@ router.post('/sessions/:id/end', requireAuth, ah(async (req, res) => {
 // A session that is already live must use /sessions/:id/end instead.
 router.post('/sessions/:id/cancel', requireAuth, ah(async (req, res) => {
   const id = String(req.params.id || '');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT id, status FROM twitch_stream_sessions WHERE id = $1 AND host_user_id = $2 LIMIT 1`,
     [id, req.user.id]
   );
@@ -891,7 +897,7 @@ router.post('/sessions/:id/cancel', requireAuth, ah(async (req, res) => {
     throw new HttpError(409, 'This stream is live — use End Stream instead.');
   if (session.status === 'ended')
     throw new HttpError(409, 'This stream session already ended.');
-  await pool.query(`DELETE FROM twitch_stream_sessions WHERE id = $1`, [session.id]);
+  await db.query(`DELETE FROM twitch_stream_sessions WHERE id = $1`, [session.id]);
   emitSessionEvent(session, 'twitch_cancelled');
   res.json({ ok: true, cancelled: true });
 }));
@@ -902,7 +908,7 @@ router.post('/sessions/:id/cancel', requireAuth, ah(async (req, res) => {
 // reports the stream online — and only while its battle is still live.
 // ---------------------------------------------------------------------------
 async function liveData() {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT s.id, s.title, s.started_at, s.broadcaster_login, s.broadcaster_display_name,
             s.broadcaster_profile_image_url, s.broadcaster_twitch_id,
             u.display_name AS host_display, u.username AS host_username,
@@ -972,32 +978,63 @@ async function liveData() {
 // push path when configured.
 // ---------------------------------------------------------------------------
 let sweeperTimer = null;
+let activeSweepTask = null;
+
 function startLiveSweeper(intervalMs = SWEEP_MS) {
   if (sweeperTimer) return;
+
   const tick = async () => {
-    if (!isConfigured()) return; // nothing verifiable without credentials
+    if (!isConfigured()) return;
     try {
-      const { rows } = await pool.query(
+      const { rows } = await db.query(
         `SELECT DISTINCT broadcaster_twitch_id
            FROM twitch_stream_sessions
           WHERE status IN ('preparing','live') AND broadcaster_twitch_id IS NOT NULL`
       );
+
       for (const { broadcaster_twitch_id: id } of rows) {
         const state = await broadcasterOnline(id, true);
-        if (state.online === null) continue; // transient API trouble — retry next tick
+        if (state.online === null) continue;
         if (state.online) await applyStreamOnline(id);
         else await applyStreamOffline(id, { immediate: false });
       }
+
       await expireStalePreparing();
     } catch (err) {
       console.warn('[twitch] live sweeper error:', String(err.message).slice(0, 160));
     }
   };
-  tick();
-  sweeperTimer = setInterval(tick, intervalMs);
-  sweeperTimer.unref();
+
+  const launchTick = () => {
+    if (activeSweepTask) return;
+
+    const operation = db.runInScope(() => db.registerChildTask(tick));
+    activeSweepTask = operation;
+
+    operation.catch(() => {}).finally(() => {
+      if (activeSweepTask === operation) activeSweepTask = null;
+    });
+  };
+
+  launchTick();
+  sweeperTimer = setInterval(launchTick, intervalMs);
+  if (sweeperTimer.unref) sweeperTimer.unref();
+
   if (DEV) console.log('RT twitch live sweeper: every ' + (intervalMs / 1000) + 's (Helix Get Streams verification)');
 }
+
+async function stopLiveSweeper() {
+  if (sweeperTimer) {
+    clearInterval(sweeperTimer);
+    sweeperTimer = null;
+  }
+
+  const active = activeSweepTask;
+  if (active) await active;
+}
+
+
+
 
 // ---------------------------------------------------------------------------
 // Testability seam — exported internals used by server/twitch.selftest.js.
@@ -1012,5 +1049,7 @@ module.exports = {
   isConfigured,
   eventsubRoute,
   startLiveSweeper,
+  stopLiveSweeper,
+  stopTwitchFlowCleanup,
   __selftest: selftestOnly,
 };

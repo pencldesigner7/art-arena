@@ -30,8 +30,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const {
-  pool, DEV, SESSION_TTL_DAYS, COOKIE_NAME,
+const { db, DEV, SESSION_TTL_DAYS, COOKIE_NAME,
   sha256, HttpError, ah, fullUser, cookieOpts,
 } = require('./lib');
 
@@ -93,10 +92,16 @@ function failRedirect(req, res, reason) {
 // mid-flow just means "try again" (the state probe fails gracefully).
 // ---------------------------------------------------------------------------
 const flows = new Map();
-setInterval(() => {
+const flowExpiryTimer = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of flows) if (now - v.createdAt > FLOW_TTL_MS) flows.delete(k);
-}, 60 * 1000).unref();
+}, 60 * 1000);
+if (flowExpiryTimer.unref) flowExpiryTimer.unref();
+
+function stopDiscordAuthCleanup() {
+  clearInterval(flowExpiryTimer);
+  flows.clear();
+}
 
 const newOpaque = (bytes) => crypto.randomBytes(bytes).toString('base64url');
 const b64url = (buf) => buf.toString('base64url');
@@ -175,18 +180,18 @@ async function resolveDiscordUser(info) {
 
   // 1) Already linked to an Art Arena user? Sign them in as that user.
   {
-    const client = await pool.connect();
+    const client = await db.connect();
     try {
       const uid = await linkedUserIdByDiscordId(client, sub);
       if (uid) return { user: await userRowById(client, uid), created: false };
-    } finally { client.release(); }
+    } finally { await client.release(); }
   }
 
   // 2) Verified email matches an existing account → LINK, don't duplicate.
   if (verified) {
-    const byEmail = await pool.query(`SELECT id FROM users WHERE email = $1`, [email]);
+    const byEmail = await db.query(`SELECT id FROM users WHERE email = $1`, [email]);
     if (byEmail.rows[0]) {
-      const client = await pool.connect();
+      const client = await db.connect();
       try {
         await client.query('BEGIN');
         await client.query(
@@ -206,12 +211,12 @@ async function resolveDiscordUser(info) {
           if (uid) return { user: await userRowById(client, uid), created: false };
         }
         throw err;
-      } finally { client.release(); }
+      } finally { await client.release(); }
     }
   }
 
   // 3) Brand-new Art Arena user — the registration transaction recipe.
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
 
@@ -265,7 +270,7 @@ async function resolveDiscordUser(info) {
       throw new HttpError(409, 'This Discord email already has an Art Arena account — sign in with email + password.');
     }
     throw err;
-  } finally { client.release(); }
+  } finally { await client.release(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,13 +343,13 @@ router.get('/callback', ah(async (req, res) => {
   // same cookie). The token then doubles as the one-time handoff token.
   const token = newOpaque(32);
   const ua = String(req.get('user-agent') || '').slice(0, 255) || null;
-  await pool.query(
+  await db.query(
     `INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at)
      VALUES ($1, $2, $3, $4::inet, now() + ($5 || ' days')::interval)`,
     [user.id, sha256(token), ua, req.ip || null, SESSION_TTL_DAYS]
   );
-  await pool.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
-  await pool.query(
+  await db.query(`UPDATE users SET last_login_at = now() WHERE id = $1`, [user.id]);
+  await db.query(
     `INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at)
      VALUES ($1, 'oauth_handoff', $2, now() + ($3 || ' minutes')::interval)`,
     [user.id, sha256(token), HANDOFF_TTL_MIN]
@@ -367,7 +372,7 @@ router.post('/complete', ah(async (req, res) => {
   if (!handoff || typeof handoff !== 'string' || handoff.length > 256)
     throw new HttpError(400, 'This sign-in link has expired — please sign in with Discord again.');
 
-  const t = await pool.query(
+  const t = await db.query(
     `SELECT id, user_id FROM auth_tokens
       WHERE token_hash = $1
         AND purpose = 'oauth_handoff'
@@ -379,7 +384,7 @@ router.post('/complete', ah(async (req, res) => {
     throw new HttpError(400, 'This sign-in link has expired — please sign in with Discord again.');
 
   // Claim it (single-use, even under a race).
-  const claim = await pool.query(
+  const claim = await db.query(
     `UPDATE auth_tokens SET used_at = now()
       WHERE id = $1 AND used_at IS NULL
       RETURNING id`,
@@ -391,7 +396,7 @@ router.post('/complete', ah(async (req, res) => {
   // The handoff token IS the session token minted in the callback —
   // confirm that session is still alive, then hand it to the client
   // exactly like a login response (fullUser payload + session_token).
-  const s = await pool.query(
+  const s = await db.query(
     `SELECT u.id, u.username, u.email, u.display_name, u.account_status,
             u.two_factor_enabled, u.last_login_at, u.email_verified_at,
             u.created_at AS joined_at
@@ -415,4 +420,4 @@ router.post('/complete', ah(async (req, res) => {
 }));
 
 router.moduleInfo = { isConfigured };
-module.exports = { router, isConfigured };
+module.exports = { router, isConfigured, stopDiscordAuthCleanup };

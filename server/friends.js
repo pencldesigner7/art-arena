@@ -26,7 +26,7 @@
  * ============================================================================
  */
 const express = require('express');
-const { pool, HttpError, ah, requireAuth, avatarUrlOf } = require('./lib');
+const { db, HttpError, ah, requireAuth, avatarUrlOf } = require('./lib');
 const rt = require('./realtime');
 const { notifyUser } = require('./notify');
 
@@ -36,7 +36,7 @@ router.use(requireAuth);
 const TEAM_SIZE = 3; // 3v3: me + 2 friends per side
 
 async function areFriends(a, b, q) {
-  const { rows } = await (q || pool).query(
+  const { rows } = await (q || db).query(
     `SELECT 1 FROM friendships
       WHERE user_a = LEAST($1::uuid,$2::uuid) AND user_b = GREATEST($1::uuid,$2::uuid)`, [a, b]);
   return !!rows[0];
@@ -44,7 +44,7 @@ async function areFriends(a, b, q) {
 
 /** Friends with presence (open WebSocket = online) and current room. */
 async function friendsOf(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT u.id, u.username, u.display_name, f.created_at AS since,
             p.avatar_storage_key, p.updated_at AS profile_updated_at,
             (SELECT r.code FROM battle_rooms r
@@ -68,7 +68,7 @@ async function friendsOf(userId) {
 router.get('/friends/list', ah(async (req, res) => {
   const friends = await friendsOf(req.user.id);
   // my invitable rooms: rooms I host that are in lobby with a free seat
-  const { rows: rooms } = await pool.query(
+  const { rows: rooms } = await db.query(
     `SELECT r.code, r.name, r.battle_mode, r.max_players, r.visibility,
             (SELECT count(*) FROM room_participants rp
               WHERE rp.room_id = r.id AND rp.state IN ('waiting','ready'))::int AS player_count
@@ -85,7 +85,7 @@ router.get('/friends/list', ah(async (req, res) => {
 
 /** Invite a friend into one of MY rooms (host only, lobby, free seat). */
 async function inviteToRoom(fromUser, toUserId, code, extra) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT r.id, r.code, r.name, r.host_id, r.status, r.max_players, r.battle_mode,
             (SELECT count(*) FROM room_participants rp
               WHERE rp.room_id = r.id AND rp.state IN ('waiting','ready'))::int AS player_count,
@@ -102,14 +102,14 @@ async function inviteToRoom(fromUser, toUserId, code, extra) {
   // cannot accept this invitation (the join-time seat rule would reject it).
   // Fail the invite now with an honest reason instead of a confusing late
   // error on their side.
-  const { rows: frSeat } = await pool.query(
+  const { rows: frSeat } = await db.query(
     `SELECT u.username FROM users u JOIN room_participants rp ON rp.user_id = u.id
       WHERE u.id = $1 AND rp.state IN ('waiting','ready') AND rp.room_id <> $2
       LIMIT 1`, [toUserId, room.id]);
   if (frSeat[0])
     throw new HttpError(409, '@' + frSeat[0].username + ' is already in a room — they need to leave it before you can invite them.');
   // one live invitation per (room, friend) — re-inviting just re-pushes it
-  const { rows: dup } = await pool.query(
+  const { rows: dup } = await db.query(
     `SELECT id FROM notifications
       WHERE user_id = $1 AND type = 'room_invitation' AND payload->>'room_code' = $2
         AND payload->>'handled' IS NULL AND created_at > now() - interval '2 hours'`, [toUserId, room.code]);
@@ -126,7 +126,7 @@ router.get('/friends/:userId/availability', ah(async (req, res) => {
   if (!/^[0-9a-f-]{36}$/i.test(to)) throw new HttpError(400, 'Invalid user id.');
   if (!(await areFriends(req.user.id, to))) throw new HttpError(403, 'You can only check availability for friends.');
 
-  const { rows: uRows } = await pool.query(
+  const { rows: uRows } = await db.query(
     `SELECT u.id, u.username, u.display_name,
             (SELECT r.code FROM battle_rooms r
               WHERE r.deleted_at IS NULL AND r.status IN ('lobby','starting','in_battle')
@@ -184,7 +184,7 @@ router.post('/friends/:userId/invite', ah(async (req, res) => {
 router.post('/friends/invitations/:notificationId/:action', ah(async (req, res) => {
   const action = req.params.action === 'accept' ? 'accepted' : req.params.action === 'decline' ? 'declined' : null;
   if (!action) throw new HttpError(400, 'Unknown action.');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE notifications SET payload = payload || jsonb_build_object('handled',
         CASE WHEN $3::text='accepted' AND payload->>'challenge_invite'='true'
                   AND payload->>'expires_at' IS NOT NULL AND (payload->>'expires_at')::timestamptz <= now()
@@ -214,7 +214,7 @@ router.post('/friends/invitations/:notificationId/:action', ah(async (req, res) 
 // today it drives invitations + a 3v3 room opened through the rooms API.
 // ---------------------------------------------------------------------------
 async function draftOf(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT d.id, d.name, d.updated_at,
             COALESCE(json_agg(json_build_object(
                 'id', u.id, 'username', u.username, 'display_name', u.display_name,
@@ -248,10 +248,10 @@ router.put('/teams/draft', ah(async (req, res) => {
     if (!(await areFriends(req.user.id, id))) throw new HttpError(403, 'Only your friends can be added to a team here — random players join through open rooms.');
     // v65: Add to My Side needs the friend ONLINE and not already in another room
     if (!rt.isUserOnline(id)) {
-      const u = (await pool.query('SELECT username FROM users WHERE id = $1', [id])).rows[0];
+      const u = (await db.query('SELECT username FROM users WHERE id = $1', [id])).rows[0];
       throw new HttpError(409, `@${u ? u.username : 'Friend'} is offline — invite them when they are online to add them to your side.`);
     }
-    const { rows: frSeat } = await pool.query(
+    const { rows: frSeat } = await db.query(
       `SELECT u.username, r.code FROM users u
          JOIN room_participants rp ON rp.user_id = u.id
          JOIN battle_rooms r ON r.id = rp.room_id
@@ -262,7 +262,7 @@ router.put('/teams/draft', ah(async (req, res) => {
     }
   }
   const name = b.name === undefined ? null : String(b.name || '').trim().slice(0, 40) || null;
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
@@ -278,7 +278,7 @@ router.put('/teams/draft', ah(async (req, res) => {
          ON CONFLICT (draft_id, user_id) DO UPDATE SET position = EXCLUDED.position`, [draftId, ids[i], i + 1]);
     }
     await client.query('COMMIT');
-  } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+  } catch (e) { await client.query('ROLLBACK'); throw e; } finally { await client.release(); }
   res.json(await draftOf(req.user.id));
 }));
 
@@ -290,7 +290,7 @@ router.post('/teams/draft/invite', ah(async (req, res) => {
   let sent = 0;
   for (const m of d.members) {
     if (m.status === 'invited' || m.status === 'accepted') continue;
-    await pool.query(`UPDATE team_draft_members SET status = 'invited', invited_at = now() WHERE draft_id = $1 AND user_id = $2`, [d.id, m.id]);
+    await db.query(`UPDATE team_draft_members SET status = 'invited', invited_at = now() WHERE draft_id = $1 AND user_id = $2`, [d.id, m.id]);
     await notifyUser(m.id, 'team_invitation', {
       draft_id: d.id, team_name: d.name || null, mode: '3v3',
       from_user_id: req.user.id, from_username: req.user.username, from_display_name: req.user.display_name,
@@ -304,13 +304,13 @@ router.post('/teams/draft/invite', ah(async (req, res) => {
 router.post('/teams/invitations/:draftId/:action', ah(async (req, res) => {
   const action = req.params.action === 'accept' ? 'accepted' : req.params.action === 'decline' ? 'declined' : null;
   if (!action) throw new HttpError(400, 'Unknown action.');
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE team_draft_members m SET status = $3, responded_at = now()
        FROM team_drafts d
       WHERE m.draft_id = d.id AND d.id = $1 AND m.user_id = $2 AND m.status IN ('drafted','invited')
       RETURNING d.captain_id`, [String(req.params.draftId), req.user.id, action]);
   if (!rows[0]) throw new HttpError(409, 'That team invitation is no longer open.');
-  await pool.query(
+  await db.query(
     `UPDATE notifications SET payload = payload || jsonb_build_object('handled', $3::text)
       WHERE user_id = $2 AND type = 'team_invitation' AND payload->>'draft_id' = $1 AND payload->>'handled' IS NULL`,
     [String(req.params.draftId), req.user.id, action]);

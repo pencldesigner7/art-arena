@@ -21,7 +21,7 @@
  * ============================================================================
  */
 const express = require('express');
-const { pool, HttpError, ah, requireAuth } = require('./lib');
+const { db, HttpError, ah, requireAuth } = require('./lib');
 const rt = require('./realtime');
 const { roomByCode, roomPayload, canViewRoom, battleChallengePayload } = require('./rooms');
 const { lockChallengeCore } = require('./challenge'); // v35: single challenge core
@@ -42,7 +42,7 @@ function requireRoomHost(room, me) {
 // CATEGORIES — what the randomizer can pick from (with live element counts)
 // ---------------------------------------------------------------------------
 router.get('/randomizer/categories', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT c.key, c.display_name, c.icon, c.sort_order, c.is_optional,
             (SELECT count(*)::int FROM randomizer_elements e
               WHERE e.category = c.key AND e.status = 'active') AS count
@@ -69,7 +69,7 @@ router.post('/rooms/:code/randomizer-config', ah(async (req, res) => {
   if (!Array.isArray(catsIn))
     throw new HttpError(400, 'Categories must be a list.');
 
-  const { rows: valid } = await pool.query(
+  const { rows: valid } = await db.query(
     `SELECT key FROM randomizer_categories WHERE is_active`
   );
   const validKeys = new Set(valid.map((r) => r.key));
@@ -80,7 +80,7 @@ router.post('/rooms/:code/randomizer-config', ah(async (req, res) => {
     throw new HttpError(400, 'Select at least one category.');
 
   const config = { categories: cats, difficulty: difficultyFor(cats.length), updated_at: new Date().toISOString() };
-  const saved = await pool.query(
+  const saved = await db.query(
     `UPDATE battle_rooms SET randomizer_config = $1 WHERE id = $2 AND host_id = $3
       AND status = 'lobby' AND deleted_at IS NULL AND COALESCE(origin,'created') = 'created'
       RETURNING id`, [JSON.stringify(config), room.id, req.user.id]
@@ -94,7 +94,7 @@ router.post('/rooms/:code/randomizer-config', ah(async (req, res) => {
 // LOCK CHALLENGE — the server generates the OFFICIAL, LOCKED challenge
 // ---------------------------------------------------------------------------
 router.post('/battles/:id/lock-challenge', ah(async (req, res) => {
-  const client = await pool.connect();
+  const client = await db.connect();
   let code;
   let summary;
   try {
@@ -129,7 +129,7 @@ router.post('/battles/:id/lock-challenge', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 
   rt.emitRoom(code, {
@@ -137,7 +137,7 @@ router.post('/battles/:id/lock-challenge', ah(async (req, res) => {
     by: req.user.username,
     summary,
   });
-  const { rows: st } = await pool.query(
+  const { rows: st } = await db.query(
     'SELECT status, countdown_ends_at FROM battles WHERE id = $1', [req.params.id]
   );
   res.json({
@@ -151,7 +151,7 @@ router.post('/battles/:id/lock-challenge', ah(async (req, res) => {
 // CHALLENGE — the locked result (same for everyone)
 // ---------------------------------------------------------------------------
 router.get('/battles/:id/challenge', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.room_id, r.code, b.status
        FROM battles b
        JOIN battle_rooms r ON r.id = b.room_id

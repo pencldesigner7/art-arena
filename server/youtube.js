@@ -44,7 +44,7 @@
  */
 const crypto = require('crypto');
 const express = require('express');
-const { pool, DEV, HttpError, ah, requireAuth } = require('./lib');
+const { db, DEV, HttpError, ah, requireAuth } = require('./lib');
 
 const router = express.Router();
 
@@ -98,10 +98,16 @@ function safeReturnTo(raw) {
 // Single-use, < 10 min, memory store (a restart mid-flow = "try again").
 // ---------------------------------------------------------------------------
 const flows = new Map();
-setInterval(() => {
+const flowExpiryTimer = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of flows) if (now - v.createdAt > FLOW_TTL_MS) flows.delete(k);
-}, 60 * 1000).unref();
+}, 60 * 1000);
+if (flowExpiryTimer.unref) flowExpiryTimer.unref();
+
+function stopYouTubeFlowCleanup() {
+  clearInterval(flowExpiryTimer);
+  flows.clear();
+}
 
 const newOpaque = (bytes) => crypto.randomBytes(bytes).toString('base64url');
 
@@ -157,7 +163,7 @@ async function refreshAccessToken(env, refreshToken) {
 // Connection persistence
 // ---------------------------------------------------------------------------
 async function getConnection(userId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT user_id, channel_id, channel_title, channel_thumbnail,
             token_expires_at, status, connected_at, updated_at
        FROM youtube_connections
@@ -172,7 +178,7 @@ async function getConnection(userId) {
 // dead — the UI must show the reconnect state, never a fake connected one).
 async function usableAccessToken(userId) {
   requireConfigured();
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT access_token, refresh_token, token_expires_at, status
        FROM youtube_connections WHERE user_id = $1`,
     [userId]
@@ -187,7 +193,7 @@ async function usableAccessToken(userId) {
   const out = await refreshAccessToken(env, conn.refresh_token);
   if (out.error) {
     if (/invalid_grant|invalid_refresh_token|unauthorized_client/.test(out.error)) {
-      await pool.query(
+      await db.query(
         `UPDATE youtube_connections SET status = 'revoked', updated_at = now() WHERE user_id = $1`,
         [userId]
       );
@@ -195,7 +201,7 @@ async function usableAccessToken(userId) {
     }
     throw new HttpError(502, 'Could not refresh the YouTube authorization — please try again.');
   }
-  await pool.query(
+  await db.query(
     `UPDATE youtube_connections
         SET access_token = $2, token_expires_at = now() + ($3 || ' seconds')::interval, updated_at = now()
       WHERE user_id = $1`,
@@ -247,7 +253,7 @@ async function syncBroadcastRow(row, accessToken) {
     const lc = yt && yt.status && yt.status.lifeCycleStatus;
     if (lc) {
       const next = mapLifecycle(lc);
-      await pool.query(
+      await db.query(
         `UPDATE youtube_broadcasts SET last_known_status = $2, last_synced_at = now() WHERE id = $1`,
         [row.id, next]
       );
@@ -367,7 +373,7 @@ router.get('/callback', ah(async (req, res) => {
 
   // Upsert the connection. Keep an older refresh token if Google omitted one
   // (repeat consents may not re-issue it).
-  await pool.query(
+  await db.query(
     `INSERT INTO youtube_connections
        (user_id, channel_id, channel_title, channel_thumbnail, access_token,
         refresh_token, token_expires_at, scopes, status)
@@ -391,7 +397,7 @@ router.get('/callback', ah(async (req, res) => {
 
 // Disconnect — revoke at Google, then forget the connection server-side.
 router.post('/disconnect', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT access_token, refresh_token FROM youtube_connections WHERE user_id = $1`,
     [req.user.id]
   );
@@ -403,14 +409,14 @@ router.post('/disconnect', requireAuth, ah(async (req, res) => {
         await fetch(`${GOOGLE_REVOKE_URL}?token=${encodeURIComponent(tokenToRevoke)}`, { method: 'POST' });
       } catch (_) { /* revocation is best-effort; the row is deleted anyway */ }
     }
-    await pool.query('DELETE FROM youtube_connections WHERE user_id = $1', [req.user.id]);
+    await db.query('DELETE FROM youtube_connections WHERE user_id = $1', [req.user.id]);
   }
   res.json({ disconnected: true });
 }));
 
 // My broadcasts (status-synced when credentials allow).
 router.get('/broadcasts', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.id, b.title, b.privacy, b.scheduled_start, b.watch_url,
             b.last_known_status, b.last_synced_at, b.created_at,
             b.room_id, r.code AS room_code, r.name AS room_name,
@@ -448,7 +454,7 @@ router.post('/broadcasts', requireAuth, ah(async (req, res) => {
   if (!cleanTitle) throw new HttpError(400, 'A stream title is required.');
 
   // Room + ownership + pre-match state (server-authoritative).
-  const { rows: roomRows } = await pool.query(
+  const { rows: roomRows } = await db.query(
     `SELECT r.id, r.code, r.name, r.status, r.host_id
        FROM battle_rooms r
       WHERE UPPER(r.code) = UPPER($1) AND r.deleted_at IS NULL
@@ -463,7 +469,7 @@ router.post('/broadcasts', requireAuth, ah(async (req, res) => {
     throw new HttpError(409, 'Go Live is only available before the match starts.');
 
   // One broadcast per (room, owner) — reuse instead of duplicates.
-  const { rows: existing } = await pool.query(
+  const { rows: existing } = await db.query(
     `SELECT * FROM youtube_broadcasts WHERE room_id = $1 AND user_id = $2 LIMIT 1`,
     [room.id, req.user.id]
   );
@@ -534,7 +540,7 @@ router.post('/broadcasts', requireAuth, ah(async (req, res) => {
   // 4) remember everything server-side — INCLUDING the ingestion info for
   //    the future Stream Studio (never returned to the browser in v50).
   const ingestion = (stream.cdn && stream.cdn.ingestionInfo) || {};
-  const { rows: inserted } = await pool.query(
+  const { rows: inserted } = await db.query(
     `INSERT INTO youtube_broadcasts
        (user_id, room_id, battle_id, youtube_broadcast_id, youtube_stream_id,
         stream_name, ingestion_address, title, privacy, scheduled_start,
@@ -556,7 +562,7 @@ router.post('/broadcasts', requireAuth, ah(async (req, res) => {
 // row so no stale "starting" state survives, and best-effort tells YouTube
 // the broadcast is gone when provider credentials exist.
 router.post('/broadcasts/:id/cancel', requireAuth, ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT id, last_known_status FROM youtube_broadcasts WHERE id = $1 AND user_id = $2 LIMIT 1`,
     [String(req.params.id || ''), req.user.id]
   );
@@ -575,7 +581,7 @@ router.post('/broadcasts/:id/cancel', requireAuth, ah(async (req, res) => {
         { method: 'DELETE' }).catch(() => null);
     }
   }
-  await pool.query(`DELETE FROM youtube_broadcasts WHERE id = $1`, [b.id]);
+  await db.query(`DELETE FROM youtube_broadcasts WHERE id = $1`, [b.id]);
   res.json({ ok: true, cancelled: true });
 }));
 
@@ -604,13 +610,13 @@ const LIVE_SQL = `
      AND (bt.id IS NULL OR bt.status NOT IN ('complete','cancelled','forfeited','disqualified'))`;
 
 async function liveData() {
-  const { rows } = await pool.query(`${LIVE_SQL} ORDER BY b.scheduled_start ASC LIMIT 100`);
+  const { rows } = await db.query(`${LIVE_SQL} ORDER BY b.scheduled_start ASC LIMIT 100`);
   // Genuine verification: when credentials exist, refresh statuses from
   // YouTube (per broadcasting artist). A 'live' status we cannot verify
   // RIGHT NOW (no credentials / no connection) is NEVER advertised — a
   // stored status alone must not put a card in LIVE NOW.
   const { rows: conns } = isConfigured()
-    ? await pool.query(`SELECT user_id, access_token FROM youtube_connections WHERE status = 'active'`)
+    ? await db.query(`SELECT user_id, access_token FROM youtube_connections WHERE status = 'active'`)
     : { rows: [] };
   const tokensByUser = new Map(conns.map((c) => [String(c.user_id), c.access_token]));
   const synced = [];
@@ -643,4 +649,4 @@ async function liveData() {
   };
 }
 
-module.exports = { router, liveData, isConfigured };
+module.exports = { router, liveData, isConfigured, stopYouTubeFlowCleanup };

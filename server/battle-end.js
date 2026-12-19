@@ -37,7 +37,7 @@
  *  so a late poller can never see a stale 'active' battle either.
  * ============================================================================
  */
-const { pool, DEV } = require('./lib');
+const { db, DEV } = require('./lib');
 const rt = require('./realtime');
 const { notifyUser } = require('./notify'); // v73 COMMUNITY phase 4: result notifications
 
@@ -86,7 +86,7 @@ const VOTING_WINDOW_S = Number(process.env.VOTING_WINDOW_S || 120); // v58: 2-mi
  *         { code, battleId, phase:'complete', outcome } | null.
  */
 async function finishBattleIfDue(battleId) {
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows: br } = await client.query(
@@ -135,7 +135,7 @@ async function finishBattleIfDue(battleId) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 }
 
@@ -147,7 +147,7 @@ async function finishBattleIfDue(battleId) {
  * Returns { code, battleId, phase:'complete', outcome, winner_id, tally } | null.
  */
 async function decideBattleIfDue(battleId) {
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows: br } = await client.query(
@@ -239,7 +239,7 @@ async function decideBattleIfDue(battleId) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 }
 
@@ -376,7 +376,7 @@ async function decideInTx(client, b, { winnerId, scores, reason, team, teamWinne
 // voter may cast one ballot per lane. 1v1 stays a single lane (all votes
 // land on lane 1), so `options` keeps its historical meaning there.
 async function voteState(battleId, me) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT bp.user_id, u.username, u.display_name, bp.seat,
             count(v.id)::int AS votes
        FROM battle_participants bp
@@ -392,7 +392,7 @@ async function voteState(battleId, me) {
       GROUP BY bp.user_id, u.username, u.display_name, bp.seat
       ORDER BY bp.seat`, [battleId]
   );
-  const { rows: mr } = await pool.query(
+  const { rows: mr } = await db.query(
     `SELECT r.battle_mode FROM battles b JOIN battle_rooms r ON r.id = b.room_id
       WHERE b.id = $1`, [battleId]
   );
@@ -400,7 +400,7 @@ async function voteState(battleId, me) {
   let mine = null;
   const myVotes = {};
   if (me) {
-    const { rows: mv } = await pool.query(
+    const { rows: mv } = await db.query(
       `SELECT voted_for, lane FROM battle_votes WHERE battle_id = $1 AND voter_id = $2`,
       [battleId, me]);
     for (const m of mv) { myVotes[m.lane] = m.voted_for; }
@@ -434,11 +434,15 @@ async function voteState(battleId, me) {
 // the votes and declare the result. Each through its idempotent core.
 // ---------------------------------------------------------------------------
 let sweeperTimer = null;
-function startBattleEndSweeper() {
-  if (sweeperTimer) return sweeperTimer;
-  sweeperTimer = setInterval(async () => {
+let activeSweeperTask = null;
+let stoppingSweeper = false;
+
+function launchBattleEndSweep() {
+  if (stoppingSweeper || activeSweeperTask) return;
+
+  const operation = db.runInScope(() => db.registerChildTask(async () => {
     try {
-      const { rows } = await pool.query(
+      const { rows } = await db.query(
         `SELECT id FROM battles
           WHERE status = 'active' AND official_end_time IS NOT NULL
             AND official_end_time <= now()`
@@ -447,7 +451,7 @@ function startBattleEndSweeper() {
         const r = await finishBattleIfDue(b.id);
         if (r) announce(r);
       }
-      const { rows: due } = await pool.query(
+      const { rows: due } = await db.query(
         `SELECT id FROM battles
           WHERE status = 'judging' AND voting_ends_at IS NOT NULL
             AND voting_ends_at <= now()`
@@ -456,12 +460,34 @@ function startBattleEndSweeper() {
         const r = await decideBattleIfDue(b.id);
         if (r) announce(r);
       }
-    } catch (e) { console.error('[battle-end sweeper]', e.message); }
-  }, 1000);
+    } catch (e) {
+      console.error('[battle-end sweeper]', e.message);
+    }
+  }));
+
+  activeSweeperTask = operation;
+  operation.catch(() => {}).finally(() => {
+    if (activeSweeperTask === operation) activeSweeperTask = null;
+  });
+}
+
+function startBattleEndSweeper() {
+  if (sweeperTimer) return sweeperTimer;
+  stoppingSweeper = false;
+  sweeperTimer = setInterval(launchBattleEndSweep, 1000);
   if (sweeperTimer.unref) sweeperTimer.unref();
   return sweeperTimer;
 }
 
+async function stopBattleEndSweeper() {
+  stoppingSweeper = true;
+  if (sweeperTimer) {
+    clearInterval(sweeperTimer);
+    sweeperTimer = null;
+  }
+  const active = activeSweeperTask;
+  if (active) await Promise.allSettled([active]);
+}
 // One place that tells the room what just happened (the read-path
 // self-heals in rooms.js call this too).
 function announce(r) {
@@ -484,4 +510,4 @@ function announce(r) {
   }
 }
 
-module.exports = { finishBattleIfDue, decideBattleIfDue, voteState, announce, startBattleEndSweeper, VOTING_WINDOW_S };
+module.exports = { finishBattleIfDue, decideBattleIfDue, voteState, announce, startBattleEndSweeper, stopBattleEndSweeper, VOTING_WINDOW_S };

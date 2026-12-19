@@ -38,7 +38,7 @@
  * ============================================================================
  */
 const express = require('express');
-const { pool, HttpError, ah, requireAuth, premiumOf, avatarUrlOf,
+const { db, HttpError, ah, requireAuth, premiumOf, avatarUrlOf,
 } = require('./lib');
 const rt = require('./realtime');
 const { lockChallengeCore, varyPalette } = require('./challenge');
@@ -84,7 +84,7 @@ async function validateDrawingApp(b) {
   if (!('drawing_app_key' in b)) return undefined; // untouched
   const v = b.drawing_app_key == null ? null : String(b.drawing_app_key).trim();
   if (v === null) return null;
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM drawing_apps WHERE app_key = $1 AND is_active`, [v]
   );
   if (!rows[0]) throw new HttpError(400, 'Unknown drawing app.');
@@ -92,12 +92,12 @@ async function validateDrawingApp(b) {
 }
 
 async function roomById(roomId) {
-  const { rows } = await pool.query('SELECT * FROM battle_rooms WHERE id = $1', [roomId]);
+  const { rows } = await db.query('SELECT * FROM battle_rooms WHERE id = $1', [roomId]);
   return rows[0] || null;
 }
 
 async function roomByCode(code) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     'SELECT * FROM battle_rooms WHERE code = $1 AND deleted_at IS NULL',
     [String(code).trim().toUpperCase()]); // v36: codes are case-insensitive on entry
   return rows[0] || null;
@@ -109,7 +109,7 @@ async function roomByCode(code) {
 // enforced in routes (friendly 409s) AND at the DB level
 // (uq_one_active_seat_per_user) so even concurrent tabs cannot double-seat.
 async function activeRoomOf(userId, q) {
-  const { rows } = await (q || pool).query(
+  const { rows } = await (q || db).query(
     `SELECT r.code, r.status FROM battle_rooms r
       WHERE r.deleted_at IS NULL
         AND r.status IN ('lobby','starting','in_battle')
@@ -121,7 +121,7 @@ async function activeRoomOf(userId, q) {
 }
 
 async function activeParticipants(roomId, q) {
-  const client = q || pool;
+  const client = q || db;
   const { rows } = await client.query(
     `SELECT rp.user_id, rp.state, rp.seat, rp.drawing_app_key, u.username, u.display_name
        FROM room_participants rp
@@ -134,7 +134,7 @@ async function activeParticipants(roomId, q) {
 }
 
 async function spectatorsOf(roomId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT rs.user_id, u.username, u.display_name
        FROM room_spectators rs
        JOIN users u ON u.id = rs.user_id
@@ -146,7 +146,7 @@ async function spectatorsOf(roomId) {
 }
 
 async function latestBattle(roomId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT b.id, b.status, b.result_method, b.time_limit_seconds,
             b.competition_type, b.created_at,
             b.start_time, b.official_end_time, b.countdown_ends_at, -- v36: the synced clock
@@ -162,7 +162,7 @@ async function latestBattle(roomId) {
   // Build the players array in JS (node-pg returns pg arrays as strings).
   // v44: include each participant's FINAL outcome (set once the battle
   // completes) — the post-battle banner is honest about win/loss/draw.
-  const { rows: parts } = await pool.query(
+  const { rows: parts } = await db.query(
     `SELECT u.username, u.display_name, bp.seat, bp.outcome
        FROM battle_participants bp
        JOIN users u ON u.id = bp.user_id
@@ -174,7 +174,7 @@ async function latestBattle(roomId) {
   // once by the battle-end transaction — a refresh re-reads, never re-decides.
   let result = null;
   if (['result', 'complete'].includes(battle.status)) {
-    const { rows: res } = await pool.query(
+    const { rows: res } = await db.query(
       `SELECT br.method, br.decided_at, br.scores,
               u.username AS winner_username, u.display_name AS winner_display_name
          FROM battle_results br
@@ -198,7 +198,7 @@ async function latestBattle(roomId) {
 // has locked one. Elements are joined with their category display names so
 // the client never needs the categories table.
 async function battleChallengePayload(battleId) {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT bc.id, bc.generated_at, bc.summary_text,
             bce.category, cat.display_name AS category_display, bce.value
        FROM battle_challenges bc
@@ -230,7 +230,7 @@ async function roomPayload(code, me) {
   // battle clock has run out but the sweeper has not (yet) completed it,
   // complete it NOW — a late poller can never see a stale 'active' battle.
   try {
-    const due = await pool.query(
+    const due = await db.query(
       `SELECT id FROM battles
         WHERE room_id = $1 AND status = 'active'
           AND official_end_time IS NOT NULL AND official_end_time <= now()
@@ -240,7 +240,7 @@ async function roomPayload(code, me) {
       if (r) { announce(r); return roomPayload(code, me); } // fresh read
     }
     // v58: same heal for a voting window that has closed
-    const vdue = await pool.query(
+    const vdue = await db.query(
       `SELECT id FROM battles
         WHERE room_id = $1 AND status = 'judging'
           AND voting_ends_at IS NOT NULL AND voting_ends_at <= now()
@@ -255,11 +255,11 @@ async function roomPayload(code, me) {
     spectatorsOf(room.id),
     latestBattle(room.id),
     room.host_id
-      ? pool.query('SELECT id, username, display_name FROM users WHERE id = $1', [room.host_id])
+      ? db.query('SELECT id, username, display_name FROM users WHERE id = $1', [room.host_id])
       : Promise.resolve({ rows: [{}] }),
     // v62: the room's active Twitch stream session (preparing/live only —
     // ended sessions are history and never surface as a live claim).
-    pool.query(
+    db.query(
       `SELECT id, status, title, started_at, broadcaster_twitch_id,
               broadcaster_login, broadcaster_display_name, broadcaster_profile_image_url
          FROM twitch_stream_sessions
@@ -331,7 +331,7 @@ async function roomPayload(code, me) {
   let rematch = null;
   if (battle && battle.status === 'complete') {
     await expireStaleRematches();
-    const { rows: rr } = await pool.query(
+    const { rows: rr } = await db.query(
       `SELECT r.status, r.created_at AS requested_at,
               fu.username AS from_username, fu.display_name AS from_display_name,
               tu.username AS to_username, tu.display_name AS to_display_name
@@ -629,7 +629,7 @@ async function startBattleInTx(client, room, players, actorId, opts) {
 // Idempotent: re-checked under FOR UPDATE, so overlapping ticks are no-ops.
 // ---------------------------------------------------------------------------
 async function flipCountdownDown(battleId) {
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const { rows: br } = await client.query(
@@ -670,7 +670,7 @@ async function flipCountdownDown(battleId) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
 }
 
@@ -679,7 +679,7 @@ async function flipCountdownDown(battleId) {
 // manual "Lock Challenge" button as the fallback).
 async function emitCountdownIfArmed(code) {
   try {
-    const { rows } = await pool.query(
+    const { rows } = await db.query(
       `SELECT b.status, b.countdown_ends_at
          FROM battles b JOIN battle_rooms r ON r.id = b.room_id
         WHERE r.code = $1
@@ -694,72 +694,113 @@ async function emitCountdownIfArmed(code) {
   }
 }
 
+const activeRoomSweepTasks = new Map();
 let countdownSweeperTimer = null;
+let rematchSweeperTimer = null;
+
+function launchRoomSweep(key, fn) {
+  if (activeRoomSweepTasks.has(key)) return;
+
+  const operation = db.runInScope(() => db.registerChildTask(fn));
+  activeRoomSweepTasks.set(key, operation);
+
+  operation.catch((error) => {
+    console.error('[rooms-sweeper:' + key + ']', error.message);
+  }).finally(() => {
+    if (activeRoomSweepTasks.get(key) === operation) {
+      activeRoomSweepTasks.delete(key);
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
-// v51: REMATCH EXPIRY — server-authoritative 2-minute window. Any pending
-// request older than 2 minutes is expired, and the requester is REMOVED from
-// the room (their seat released) so nobody lingers as a ghost waiting for an
-// answer that is never coming. Runs on room reads AND on a 15 s timer, so it
-// is enforced even when nobody is looking at the room.
+// v51: REMATCH EXPIRY — server-authoritative 2-minute window.
 // ---------------------------------------------------------------------------
 const REMATCH_TTL_SQL = "now() - interval '2 minutes'";
+
 async function expireStaleRematches() {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE rematch_requests SET status = 'expired', responded_at = now()
       WHERE status = 'pending' AND created_at < ${REMATCH_TTL_SQL}
       RETURNING id, room_id, from_user_id,
                 (SELECT code FROM battle_rooms WHERE id = rematch_requests.room_id) AS code`
   );
+
   for (const row of rows) {
-    await pool.query(
+    await db.query(
       `UPDATE room_participants SET state = 'left', left_at = now()
         WHERE room_id = $1 AND user_id = $2 AND state IN ('waiting','ready')`,
       [row.room_id, row.from_user_id]
     );
     if (row.code) rt.emitRoom(row.code, { action: 'rematch_expired' });
   }
+
   return rows.length;
 }
-let rematchSweeperTimer = null;
+
+async function runRematchSweep() {
+  await expireStaleRematches();
+}
+
+async function runCountdownSweep() {
+  const { rows } = await db.query(
+    `SELECT id FROM battles
+      WHERE status = 'countdown' AND countdown_ends_at IS NOT NULL
+        AND countdown_ends_at <= now()`
+  );
+
+  for (const battle of rows) {
+    const result = await flipCountdownDown(battle.id);
+    if (result) {
+      rt.emitRoom(result.code, {
+        action: 'battle_active',
+        start_time: result.start_time,
+        official_end_time: new Date(
+          new Date(result.start_time).getTime() +
+          result.time_limit_seconds * 1000
+        ),
+      });
+    }
+  }
+}
+
 function startRematchSweeper() {
   if (rematchSweeperTimer) return rematchSweeperTimer;
-  rematchSweeperTimer = setInterval(() => { expireStaleRematches().catch(() => {}); }, 15000);
+
+  rematchSweeperTimer = setInterval(() => {
+    launchRoomSweep('rematch', runRematchSweep);
+  }, 15000);
+
   if (rematchSweeperTimer.unref) rematchSweeperTimer.unref();
   return rematchSweeperTimer;
 }
 
 function startCountdownSweeper() {
   if (countdownSweeperTimer) return countdownSweeperTimer;
-  countdownSweeperTimer = setInterval(async () => {
-    try {
-      const { rows } = await pool.query(
-        `SELECT id FROM battles
-          WHERE status = 'countdown' AND countdown_ends_at IS NOT NULL
-            AND countdown_ends_at <= now()`
-      );
-      for (const b of rows) {
-        const r = await flipCountdownDown(b.id);
-        if (r) {
-          rt.emitRoom(r.code, {
-            action: 'battle_active',
-            start_time: r.start_time,
-            official_end_time: new Date(new Date(r.start_time).getTime() + r.time_limit_seconds * 1000),
-          });
-        }
-      }
-    } catch (e) {
-      console.error('[countdown-sweeper]', e.message);
-    }
+
+  countdownSweeperTimer = setInterval(() => {
+    launchRoomSweep('countdown', runCountdownSweep);
   }, 1000);
+
   if (countdownSweeperTimer.unref) countdownSweeperTimer.unref();
   return countdownSweeperTimer;
+}
+
+async function stopRoomSweepers() {
+  if (rematchSweeperTimer) clearInterval(rematchSweeperTimer);
+  if (countdownSweeperTimer) clearInterval(countdownSweeperTimer);
+
+  rematchSweeperTimer = null;
+  countdownSweeperTimer = null;
+
+  await Promise.allSettled([...activeRoomSweepTasks.values()]);
 }
 
 // ---------------------------------------------------------------------------
 // LIST — rooms I'm in + public rooms open for play
 // ---------------------------------------------------------------------------
 router.get('/', ah(async (req, res) => {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT r.code, r.name, r.room_type, r.visibility, r.status, r.max_players,
             r.battle_mode,
             r.time_limit_seconds, r.result_method, r.created_at, r.host_id,
@@ -901,7 +942,7 @@ async function createRoomImpl(req, res) {
   }
   const drawingApp = await validateDrawingApp(b);
 
-  const client = await pool.connect();
+  const client = await db.connect();
   let roomId;
   try {
     if (chosenCode) {
@@ -945,17 +986,17 @@ async function createRoomImpl(req, res) {
       [roomId, req.user.id, drawingApp === undefined ? null : drawingApp]
     );
   } finally {
-    client.release();
+    await client.release();
   }
 
-  const { rows } = await pool.query('SELECT code FROM battle_rooms WHERE id = $1', [roomId]);
+  const { rows } = await db.query('SELECT code FROM battle_rooms WHERE id = $1', [roomId]);
   const payload = await roomPayload(rows[0].code, req.user.id);
   if (visibility === 'public') rt.broadcastRoomsList('created');
   // v68: a NEW public tournament is offered to queued tournament searchers
   // immediately (lazy require — matchmaking.js loads rooms.js at boot, so a
   // top-level require here would be circular; at call time both are loaded).
   if (battleMode === 'tournament' && visibility === 'public') {
-    try { require('./matchmaking').matchTournamentSearchers().catch(() => {}); } catch (_) {}
+    db.registerChildTask(() => require('./matchmaking').matchTournamentSearchers()).catch(() => {});
   }
   res.status(201).json(payload);
 }
@@ -1010,7 +1051,7 @@ async function pickSeatForJoin(client, room, userId) {
 // ---------------------------------------------------------------------------
 router.post('/:code/join', ah(async (req, res) => {
   const drawingApp = await validateDrawingApp(req.body || {});
-  const client = await pool.connect();
+  const client = await db.connect();
   let rejoined = false;
   let promoted = false;
   try {
@@ -1110,7 +1151,7 @@ router.post('/:code/join', ah(async (req, res) => {
       throw new HttpError(409, 'You are already in a room — leave it before joining another.');
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   const payload = await roomPayload(req.params.code, req.user.id);
   rt.emitRoom(payload.code, {
@@ -1135,7 +1176,7 @@ router.post('/:code/join', ah(async (req, res) => {
 //     all active participants 'left' — the card disappears from their
 //     lists the moment the room is over.
 router.post('/:code/leave', ah(async (req, res) => {
-  const client = await pool.connect();
+  const client = await db.connect();
   let closedRoom = false;
   let newHostUser = null;
   let roomVisibility = 'public';
@@ -1239,7 +1280,7 @@ router.post('/:code/leave', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   const payload = await roomPayload(req.params.code, req.user.id);
   if (wasSeated) rt.emitRoom(payload.code, { action: 'left', username: req.user.username, display_name: req.user.display_name });
@@ -1251,7 +1292,7 @@ router.post('/:code/leave', ah(async (req, res) => {
   // (their leave always succeeds). Failures log; the room stays refillable
   // for the next queue entrant either way.
   if (mm3v3Room) {
-    require('./matchmaking').backfill3v3Room(mm3v3Room)
+    db.registerChildTask(() => require('./matchmaking').backfill3v3Room(mm3v3Room))
       .catch((e) => console.error('[3v3-autofill]', e.message));
   }
   res.json(payload);
@@ -1261,7 +1302,7 @@ router.post('/:code/leave', ah(async (req, res) => {
 // READY — a lobby player signals they are ready (toggle back off again).
 // ---------------------------------------------------------------------------
 router.post('/:code/ready', ah(async (req, res) => {
-  const client = await pool.connect();
+  const client = await db.connect();
   let newState;
   let started = false;
   try {
@@ -1301,7 +1342,7 @@ router.post('/:code/ready', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   const payload = await roomPayload(req.params.code, req.user.id);
   rt.emitRoom(payload.code, {
@@ -1326,7 +1367,7 @@ router.post('/:code/ready', ah(async (req, res) => {
 router.post('/:code/canvas', ah(async (req, res) => {
   const drawingApp = await validateDrawingApp(req.body || {});
   if (!drawingApp) throw new HttpError(400, 'A drawing_app_key is required.');
-  const client = await pool.connect();
+  const client = await db.connect();
   let autoStarted = false;
   let challengeSummary = null;
   let roomCode;
@@ -1359,7 +1400,7 @@ router.post('/:code/canvas', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   rt.emitRoom(roomCode, {
     action: 'canvas',
@@ -1386,13 +1427,13 @@ router.post('/:code/spectate', ah(async (req, res) => {
   if (!['lobby', 'starting', 'in_battle'].includes(room.status))
     throw new HttpError(409, 'This room is over.');
   if (!room.spectator_allowed) throw new HttpError(403, 'Spectating is disabled for this room.');
-  const { rows: inRoom } = await pool.query(
+  const { rows: inRoom } = await db.query(
     `SELECT 1 FROM room_participants
       WHERE room_id = $1 AND user_id = $2 AND state IN ('waiting','ready')`,
     [room.id, req.user.id]
   );
   if (inRoom[0]) throw new HttpError(409, 'You are a player in this room.');
-  const ins = await pool.query(
+  const ins = await db.query(
     'INSERT INTO room_spectators (room_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING user_id',
     [room.id, req.user.id]
   );
@@ -1405,7 +1446,7 @@ router.post('/:code/spectate', ah(async (req, res) => {
 router.post('/:code/leave-spectating', ah(async (req, res) => {
   const room = await roomByCode(req.params.code);
   if (!room) throw new HttpError(404, 'Room not found.');
-  const del = await pool.query(
+  const del = await db.query(
     'DELETE FROM room_spectators WHERE room_id = $1 AND user_id = $2 RETURNING user_id',
     [room.id, req.user.id]
   );
@@ -1459,7 +1500,7 @@ router.patch('/:code', ah(async (req, res) => {
     if (tournamentLocked) throw new HttpError(409, 'A drawn tournament is locked.');
     const v = Number(b.max_players);
     const seated = room.player_count !== undefined ? room.player_count
-      : (await pool.query(`SELECT count(*)::int n FROM room_participants WHERE room_id = $1 AND state IN ('waiting','ready')`, [room.id])).rows[0].n;
+      : (await db.query(`SELECT count(*)::int n FROM room_participants WHERE room_id = $1 AND state IN ('waiting','ready')`, [room.id])).rows[0].n;
     if (!Number.isInteger(v) || v < Math.max(8, seated) || v > HARD_MAX_PLAYERS)
       throw new HttpError(400, 'A tournament must seat between 8 and 16 players (at least the ' + seated + ' already seated).');
     params.push(v);
@@ -1486,7 +1527,7 @@ router.patch('/:code', ah(async (req, res) => {
   params.push(room.id);
   const roomParam = params.length;
   params.push(req.user.id);
-  const saved = await pool.query(`UPDATE battle_rooms SET ${sets.join(', ')}
+  const saved = await db.query(`UPDATE battle_rooms SET ${sets.join(', ')}
     WHERE id = $${roomParam} AND host_id = $${params.length} AND deleted_at IS NULL
       AND COALESCE(origin,'created') = 'created' AND status IN ('lobby','ended') RETURNING id`, params);
   if (!saved.rowCount) throw new HttpError(409, 'Room ownership or state changed — refresh and try again.');
@@ -1505,7 +1546,7 @@ router.patch('/:code', ah(async (req, res) => {
 // outcome through a handled notification + a realtime push.
 // ---------------------------------------------------------------------------
 router.post('/:code/request-join', ah(async (req, res) => {
-  const { rows: roomRows } = await pool.query(
+  const { rows: roomRows } = await db.query(
     `SELECT r.*, (SELECT count(*) FROM room_participants rp
                    WHERE rp.room_id = r.id AND rp.state IN ('waiting','ready'))::int AS player_count
        FROM battle_rooms r WHERE r.code = $1 AND r.deleted_at IS NULL FOR UPDATE`, [String(req.params.code).trim().toUpperCase()]
@@ -1514,7 +1555,7 @@ router.post('/:code/request-join', ah(async (req, res) => {
   if (!room) throw new HttpError(404, "We couldn't find a room with that code.");
   if (room.host_id === req.user.id) throw new HttpError(409, 'You host this room.');
   if (room.status !== 'lobby') throw new HttpError(409, 'This room is not open to requests right now.');
-  const seated = await pool.query(
+  const seated = await db.query(
     `SELECT 1 FROM room_participants WHERE room_id = $1 AND user_id = $2 AND state IN ('waiting','ready')`, [room.id, req.user.id]
   );
   if (seated.rows.length) throw new HttpError(409, 'You are already in this room.');
@@ -1522,7 +1563,7 @@ router.post('/:code/request-join', ah(async (req, res) => {
     throw new HttpError(409, 'This room has a free seat — join it directly.');
   const mine = await activeRoomOf(req.user.id);
   if (mine) throw new HttpError(409, 'You are already in a room — leave it before requesting a seat.');
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const dup = await client.query(
@@ -1538,7 +1579,7 @@ router.post('/:code/request-join', ah(async (req, res) => {
       requester_avatar_key: null,
     });
     await client.query('COMMIT');
-  } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
+  } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { await client.release(); }
   rt.sendToUser(room.host_id, { type: 'join_request.incoming', room_code: room.code });
   res.status(201).json({ ok: true, room_code: room.code });
 }));
@@ -1580,7 +1621,7 @@ async function seatAcceptedRequester(client, room, requesterId) {
 async function answerJoinRequest(req, res, action) {
   const requesterId = String(req.params.requesterId || '');
   if (!/^[0-9a-f-]{36}$/i.test(requesterId)) throw new HttpError(400, 'Invalid user id.');
-  const client = await pool.connect();
+  const client = await db.connect();
   let outcome = null; let requesterName = null; let roomCode = String(req.params.code).trim().toUpperCase();
   try {
     await client.query('BEGIN');
@@ -1637,7 +1678,7 @@ async function answerJoinRequest(req, res, action) {
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
-  } finally { client.release(); }
+  } finally { await client.release(); }
 }
 router.post('/:code/join-requests/:requesterId/accept', ah(async (req, res) => answerJoinRequest(req, res, 'accept')));
 router.post('/:code/join-requests/:requesterId/decline', ah(async (req, res) => answerJoinRequest(req, res, 'decline')));
@@ -1653,7 +1694,7 @@ router.post('/:code/close', ah(async (req, res) => {
   // post-battle exit). Only an in-flight battle blocks closing.
   if (room.status !== 'lobby' && room.status !== 'ended')
     throw new HttpError(409, 'The battle is still in progress — it completes automatically when its clock runs out.');
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const locked = await client.query('SELECT * FROM battle_rooms WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [room.id]);
@@ -1667,7 +1708,7 @@ router.post('/:code/close', ah(async (req, res) => {
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
-  } finally { client.release(); }
+  } finally { await client.release(); }
   rt.emitRoom(room.code, { action: 'closed', by: req.user.username });
   if (room.visibility === 'public') rt.broadcastRoomsList('closed');
   res.json(await roomPayload(req.params.code, req.user.id));
@@ -1701,7 +1742,7 @@ router.post('/:code/challenge/reroll', ah(async (req, res) => {
   if (battle.status !== 'challenge_locked')
     throw new HttpError(409, 'The match has started — the challenge is locked for this battle.');
 
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
     const locked = await client.query('SELECT * FROM battle_rooms WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [room.id]);
@@ -1767,7 +1808,7 @@ router.post('/:code/challenge/reroll', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   res.json(await roomPayload(req.params.code, req.user.id));
 }));
@@ -1780,7 +1821,7 @@ router.post('/:code/challenge/reroll', ah(async (req, res) => {
 // ---------------------------------------------------------------------------
 router.post('/:code/launch', ah(async (req, res) => {
   const code = String(req.params.code).trim();
-  const client = await pool.connect();
+  const client = await db.connect();
   let countdownEnds = null;
   try {
     await client.query('BEGIN');
@@ -1820,7 +1861,7 @@ router.post('/:code/launch', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   rt.emitRoom(code, { action: 'countdown', countdown_ends_at: countdownEnds });
   res.json(await roomPayload(code, req.user.id));
@@ -1842,7 +1883,7 @@ router.post('/:code/kick', ah(async (req, res) => {
   if (target === req.user.id) throw new HttpError(400, 'You cannot kick yourself.');
   if (target === room0.host_id) throw new HttpError(403, 'The room owner cannot be kicked.');
   const code = String(req.params.code).trim();
-  const client = await pool.connect();
+  const client = await db.connect();
   let battleCancelled = false, roomEnded = false;
   try {
     await client.query('BEGIN');
@@ -1908,9 +1949,9 @@ router.post('/:code/kick', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
-  const kicked = (await pool.query('SELECT username, display_name FROM users WHERE id = $1', [target])).rows[0];
+  const kicked = (await db.query('SELECT username, display_name FROM users WHERE id = $1', [target])).rows[0];
   rt.emitRoom(code, { action: 'kicked', user_id: target, username: kicked.username, display_name: kicked.display_name, by: req.user.username });
   if (battleCancelled) rt.emitRoom(code, { action: 'battle_cancelled', reason: 'player_removed' });
   if (roomEnded) rt.emitRoom(code, { action: 'closed', by: req.user.username });
@@ -1946,7 +1987,7 @@ router.post('/:code/transfer-ownership', ah(async (req, res) => {
   const target = String((req.body || {}).user_id || '');
   if (!target) throw new HttpError(400, 'A user_id is required.');
   if (target === room.host_id) throw new HttpError(400, 'You already own this room.');
-  const client = await pool.connect();
+  const client = await db.connect();
   let rows;
   try {
     await client.query('BEGIN');
@@ -1969,7 +2010,7 @@ router.post('/:code/transfer-ownership', ah(async (req, res) => {
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
-  } finally { client.release(); }
+  } finally { await client.release(); }
   rt.emitRoom(room.code, { action: 'host_transferred', username: rows[0].uname, display_name: rows[0].dname });
   res.json(await roomPayload(room.code, req.user.id));
 }));
@@ -1978,7 +2019,7 @@ router.delete('/:code', ah(async (req, res) => {
   const room = await roomByCode(req.params.code);
   if (!room) throw new HttpError(404, 'Room not found.');
   requireRoomAdmin(room, req.user.id); // v71 (item 9): 403 for non-owners AND for matchmaking rooms
-  const { rows: battles } = await pool.query(
+  const { rows: battles } = await db.query(
     `SELECT status FROM battles WHERE room_id = $1`, [room.id]
   );
   const live = battles.filter((b) => !TERMINAL_BATTLE.includes(b.status));
@@ -1990,7 +2031,7 @@ router.delete('/:code', ah(async (req, res) => {
     // dropped them), so "cascade" never worked — deleting only the room row
     // left orphaned 'waiting' seats behind, which then blocked the
     // one-active-seat index. Delete the dependents explicitly.
-    const client = await pool.connect();
+    const client = await db.connect();
     try {
       await client.query('BEGIN');
       const locked = await client.query('SELECT * FROM battle_rooms WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [room.id]);
@@ -2013,14 +2054,14 @@ router.delete('/:code', ah(async (req, res) => {
       await client.query('ROLLBACK').catch(() => {});
       throw e;
     } finally {
-      client.release();
+      await client.release();
     }
     rt.emitRoom(room.code, { action: 'deleted', by: req.user.username });
     if (room.visibility === 'public') rt.broadcastRoomsList('closed');
     return res.json({ ok: true, archived: false });
   }
   // Archive: the room container goes away; the history stays.
-  const client = await pool.connect();
+  const client = await db.connect();
   try {
     await client.query('BEGIN');
       const locked = await client.query('SELECT * FROM battle_rooms WHERE id=$1 AND deleted_at IS NULL FOR UPDATE', [room.id]);
@@ -2044,7 +2085,7 @@ router.delete('/:code', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   rt.emitRoom(room.code, { action: 'deleted', by: req.user.username });
   if (room.visibility === 'public') rt.broadcastRoomsList('closed');
@@ -2071,7 +2112,7 @@ router.post('/:code/vote', ah(async (req, res) => {
   const isTeam = room.battle_mode === '3v3';
   if (!isTeam && Number.isInteger(rawLane) && rawLane > 1)
     throw new HttpError(400, 'This battle has a single lane.');
-  const client = await pool.connect();
+  const client = await db.connect();
   let battleId = null;
   try {
     await client.query('BEGIN');
@@ -2112,7 +2153,7 @@ router.post('/:code/vote', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   const vs = await voteState(battleId, null);
   rt.emitRoom(room.code, { action: 'vote', total: vs.total, tally: vs.options.map((o) => ({ user_id: o.user_id, votes: o.votes })) });
@@ -2125,7 +2166,7 @@ router.post('/:code/vote', ah(async (req, res) => {
 // the challenge is generated and locked in the same transaction.
 // ---------------------------------------------------------------------------
 router.post('/:code/start', ah(async (req, res) => {
-  const client = await pool.connect();
+  const client = await db.connect();
   let challengeSummary = null;
   try {
     await client.query('BEGIN');
@@ -2144,7 +2185,7 @@ router.post('/:code/start', ah(async (req, res) => {
     if (e.status === 409) rt.emitRoom(String(req.params.code).trim(), { action: 'start_rejected' });
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   const code = String(req.params.code).trim();
   rt.emitRoom(code, { action: 'started', by: req.user.username });
@@ -2164,14 +2205,14 @@ router.post('/:code/start', ah(async (req, res) => {
 //   POST /:code/rematch/cancel     requester takes it back
 // ---------------------------------------------------------------------------
 async function latestBattleRow(roomId, q) {
-  const { rows } = await (q || pool).query(
+  const { rows } = await (q || db).query(
     `SELECT id, status, start_time FROM battles WHERE room_id = $1 ORDER BY created_at DESC LIMIT 1`, [roomId]
   );
   return rows[0] || null;
 }
 
 async function battleOpponent(battleId, meId, q) {
-  const { rows } = await (q || pool).query(
+  const { rows } = await (q || db).query(
     `SELECT bp.user_id, u.username, u.display_name
        FROM battle_participants bp JOIN users u ON u.id = bp.user_id
       WHERE bp.battle_id = $1 AND bp.user_id <> $2 LIMIT 1`,
@@ -2196,7 +2237,7 @@ router.post('/:code/rematch', ah(async (req, res) => {
     throw new HttpError(409, 'A rematch is only available after the battle is completed.');
 
   // Only the two artists of THAT battle may rematch each other.
-  const { rows: meRow } = await pool.query(
+  const { rows: meRow } = await db.query(
     `SELECT 1 FROM battle_participants WHERE battle_id = $1 AND user_id = $2`,
     [battle.id, req.user.id]
   );
@@ -2205,7 +2246,7 @@ router.post('/:code/rematch', ah(async (req, res) => {
   if (!opponent) throw new HttpError(409, 'No opponent found for a rematch.');
 
   // One pending request per room (DB index uq_rematch_pending_per_room).
-  const { rows: pending } = await pool.query(
+  const { rows: pending } = await db.query(
     `SELECT from_user_id, to_user_id FROM rematch_requests
       WHERE room_id = $1 AND status = 'pending'`, [room.id]
   );
@@ -2220,7 +2261,7 @@ router.post('/:code/rematch', ah(async (req, res) => {
     throw new HttpError(409, '@' + opponent.username + ' is currently in another room — they cannot accept a rematch yet.');
 
   try {
-    await pool.query(
+    await db.query(
       `INSERT INTO rematch_requests (room_id, from_user_id, to_user_id) VALUES ($1, $2, $3)`,
       [room.id, req.user.id, opponent.user_id]
     );
@@ -2255,7 +2296,7 @@ router.post('/:code/rematch/accept', ah(async (req, res) => {
   if (!battle || battle.status !== 'complete')
     throw new HttpError(409, 'A rematch is only available after the battle is completed.');
 
-  const client = await pool.connect();
+  const client = await db.connect();
   let summary = null;
   let requester = null;
   try {
@@ -2330,7 +2371,7 @@ router.post('/:code/rematch/accept', ah(async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
-    client.release();
+    await client.release();
   }
   rt.emitRoom(room.code, { action: 'rematch_accepted', username: req.user.username, display_name: req.user.display_name });
   // v71 (item 5): the requester is now the owner — tell every client with
@@ -2342,7 +2383,7 @@ router.post('/:code/rematch/accept', ah(async (req, res) => {
   // v52: the rematch notification updates in place (buttons → outcome) —
     // it stays listed (persistence) but can never be acted on twice.
     try {
-      await pool.query(
+      await db.query(
         `UPDATE notifications
             SET payload = payload || jsonb_build_object('handled', 'accepted'::text),
                 read_at = COALESCE(read_at, now())
@@ -2360,7 +2401,7 @@ router.post('/:code/rematch/decline', ah(async (req, res) => {
   if (room.battle_mode === '3v3')
     throw new HttpError(409, '3v3 team battles are single matches — open a new room to run it back.');
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE rematch_requests SET status = 'declined', responded_at = now()
       WHERE room_id = $1 AND status = 'pending' AND to_user_id = $2 RETURNING id`,
     [room.id, req.user.id]
@@ -2369,7 +2410,7 @@ router.post('/:code/rematch/decline', ah(async (req, res) => {
   // v51 (spec): declining also REMOVES the decliner from the room — the
   // rematch state is cleaned up, no lingering membership. The room itself is
   // untouched: if it is public and still hosted, they can rejoin normally.
-  const { rows: goneRows } = await pool.query(
+  const { rows: goneRows } = await db.query(
     `UPDATE room_participants SET state = 'left', left_at = now()
       WHERE room_id = $1 AND user_id = $2 AND state IN ('waiting','ready')
       RETURNING user_id`,
@@ -2379,7 +2420,7 @@ router.post('/:code/rematch/decline', ah(async (req, res) => {
   if (goneRows[0]) rt.emitRoom(room.code, { action: 'left', username: req.user.username, display_name: req.user.display_name, why: 'rematch_declined' });
   // v52: decline also resolves the notification in place.
     try {
-      await pool.query(
+      await db.query(
         `UPDATE notifications
             SET payload = payload || jsonb_build_object('handled', 'declined'::text),
                 read_at = COALESCE(read_at, now())
@@ -2397,7 +2438,7 @@ router.post('/:code/rematch/cancel', ah(async (req, res) => {
   if (room.battle_mode === '3v3')
     throw new HttpError(409, '3v3 team battles are single matches — open a new room to run it back.');
 
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `UPDATE rematch_requests SET status = 'cancelled', responded_at = now()
       WHERE room_id = $1 AND status = 'pending' AND from_user_id = $2 RETURNING id`,
     [room.id, req.user.id]
@@ -2415,7 +2456,7 @@ router.post('/:code/rematch/cancel', ah(async (req, res) => {
 // to the queue transaction (atomic match).
 // ---------------------------------------------------------------------------
 async function createMatchRoom(userA, userB, client) {
-  const q = client || pool;
+  const q = client || db;
   let roomId;
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
@@ -2456,7 +2497,7 @@ async function canViewRoom(code, user) {
   const room = await roomByCode(code);
   if (!room) return { ok: false, reason: 'Room not found.' };
   if (room.visibility === 'public') return { ok: true };
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `SELECT 1 FROM room_participants WHERE room_id = $1 AND user_id = $2
        UNION
      SELECT 1 FROM room_spectators WHERE room_id = $1 AND user_id = $2`,
@@ -2467,4 +2508,4 @@ async function canViewRoom(code, user) {
     : { ok: false, reason: 'You do not have access to that room.' };
 }
 
-module.exports = { router, canViewRoom, roomByCode, roomPayload, battleChallengePayload, createMatchRoom, createRoomForUser, startCountdownSweeper, startRematchSweeper, activeRoomOf, pickSeatForJoin, newRoomCode };
+module.exports = { router, canViewRoom, roomByCode, roomPayload, battleChallengePayload, createMatchRoom, createRoomForUser, startCountdownSweeper, startRematchSweeper, stopRoomSweepers, activeRoomOf, pickSeatForJoin, newRoomCode };
